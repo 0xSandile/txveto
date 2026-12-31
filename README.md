@@ -8,16 +8,23 @@ Evaluate a prepared EVM transaction against a YAML policy. txveto uses token eve
 
 ## Quickstart (zero RPC required)
 
-Try the built-in offline demo showing 3 real attack patterns blocked and 1 safe transfer allowed:
+To run [v0.3.1](https://github.com/0xSandile/txveto/releases/tag/v0.3.1) from source, use Node.js 22.18+ or 24.11+ with Corepack. The offline demo blocks three transactions and allows one safe transfer.
 
 ```bash
-npx txveto demo
+git clone --branch v0.3.1 --depth 1 https://github.com/0xSandile/txveto.git
+cd txveto
+corepack pnpm install --frozen-lockfile
+corepack pnpm run build
+node dist/cli/index.js demo
 ```
 
 ## Install
 
+The following commands use the version available on npm. GitHub releases and npm publication are separate.
+
 ```bash
 pnpm add txveto viem
+pnpm exec txveto demo
 ```
 
 Requires Node.js `>=22.12.0` and `viem` `>=2.49.0 <3.0.0` (peer dependency).

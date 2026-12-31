@@ -2,7 +2,7 @@
 
 All notable changes to `txveto` will be documented in this file.
 
-## 0.3.1 (unreleased)
+## [0.3.1](https://github.com/0xSandile/txveto/compare/v0.3.0...v0.3.1) - 2026-12-31
 
 ### Policy and integration changes
 
@@ -15,6 +15,8 @@ All notable changes to `txveto` will be documented in this file.
 
 ### Release checks
 
+- Require pull requests and CI checks for main, protect published version tags and separate manual npm publication from GitHub Releases.
+- Run coverage, dependency audits and CodeQL in CI. Give routine npm updates a one-day Dependabot cooldown.
 - Match the release tag to the dispatch commit and verify all four push CI jobs and the protected npm environment. Configure registry token authentication only when a token is supplied.
 - Check both packed consumers with declaration checking enabled. Verify allowed transfers and isolation against a local Anvil chain.
 
