@@ -41,6 +41,13 @@ function hasBlobs(raw: object) {
   );
 }
 
+// Array.every skips holes, which are not valid JSON-RPC access list entries.
+function denseArray<T>(values: readonly T[], valid: (value: T) => boolean) {
+  if (!Array.isArray(values)) return false;
+  for (const value of values) if (!valid(value)) return false;
+  return true;
+}
+
 export function validateContext(tx: TxInput): string | undefined {
   if (!tx || typeof tx !== "object" || !isAddress(tx.from) || (tx.to != null && !isAddress(tx.to)))
     return "Invalid transaction address";
@@ -96,17 +103,17 @@ export function validateContext(tx: TxInput): string | undefined {
     return "Missing EIP-7702 authorization list";
   if (
     tx.accessList !== undefined &&
-    (!Array.isArray(tx.accessList) ||
-      !tx.accessList.every(
-        (entry) =>
-          entry &&
-          typeof entry.address === "string" &&
-          isAddress(entry.address) &&
-          Array.isArray(entry.storageKeys) &&
-          entry.storageKeys.every(
-            (key: unknown) => typeof key === "string" && /^0x[0-9a-f]{64}$/i.test(key),
-          ),
-      ))
+    !denseArray(
+      tx.accessList,
+      (entry) =>
+        entry &&
+        typeof entry.address === "string" &&
+        isAddress(entry.address) &&
+        denseArray(
+          entry.storageKeys,
+          (key: unknown) => typeof key === "string" && /^0x[0-9a-f]{64}$/i.test(key),
+        ),
+    )
   )
     return "Invalid access list";
 }

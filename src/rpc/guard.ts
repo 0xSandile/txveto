@@ -88,6 +88,7 @@ export async function txInputFromRawSignedTx(rawHex: Hex, signal?: AbortSignal):
   }
   const serialized = rawHex as TransactionSerialized;
   const parsed = parseTransaction(serialized);
+  if (parsed.type === "eip4844") throw new Error("Blob transactions are unsupported");
   if ("authorizationList" in parsed && (parsed.authorizationList?.length ?? 0) > MAX_AUTHORIZATIONS)
     throw new Error("Oversized authorization list");
   signal?.throwIfAborted();
@@ -131,7 +132,6 @@ export async function txInputFromRawSignedTx(rawHex: Hex, signal?: AbortSignal):
       ? parsed.maxPriorityFeePerGas
       : undefined;
 
-  if (parsed.type === "eip4844") throw new Error("Blob transactions are unsupported");
   const tx: TxInput = {
     from,
     type: parsed.type,
@@ -203,7 +203,7 @@ function buildInvalidTxReport(
 function unsupportedCapabilities(value: object) {
   const caps = Reflect.get(value, "capabilities");
   return (
-    "dataSuffix" in value ||
+    Reflect.get(value, "dataSuffix") !== undefined ||
     (caps !== undefined &&
       (!caps || typeof caps !== "object" || Array.isArray(caps) || Object.keys(caps).length > 0))
   );
@@ -226,6 +226,16 @@ async function inspectWalletSendCalls(
   if (typeof from !== "string" || !isAddress(from) || !Array.isArray(calls) || !calls.length)
     return invalid();
   if (chainId === null || unsupportedCapabilities(param)) return invalid();
+  const unsupportedGroup = () =>
+    buildInvalidTxReport(
+      options,
+      policy,
+      "Unsupported wallet group",
+      "Wallet group needs a successful shared-state simulateCalls adapter on one chain and block",
+      "insufficient-simulation-coverage",
+    );
+  if (calls.length > 1 && !options.simulator.simulateCalls)
+    return { ...unsupportedGroup(), tx: { from } };
   let authorizations = 0;
   const txs: TxInput[] = [];
   for (const call of calls) {
@@ -257,13 +267,7 @@ async function inspectWalletSendCalls(
     // A group without complete sequential evidence is never safe to forward.
   }
   return {
-    ...buildInvalidTxReport(
-      options,
-      policy,
-      "Unsupported wallet group",
-      "Wallet group needs a successful shared-state simulateCalls adapter on one chain and block",
-      "insufficient-simulation-coverage",
-    ),
+    ...unsupportedGroup(),
     tx: { from, chainId: first.chainId },
     calls: txs,
   };

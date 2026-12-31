@@ -122,6 +122,25 @@ describe("extractEffects", () => {
     expect(effects.touchedContracts).not.toContain(ETH_SIMULATE_NATIVE_ADDRESS);
   });
 
+  it("respects an explicit opt-out of synthetic ETH logs", () => {
+    const effects = extractEffects(
+      baseTx,
+      baseSim({
+        backend: "eth_simulateV1",
+        capabilities: { nativeTransfers: false, callTrace: false, stateDiffs: false },
+        logs: [
+          {
+            address: ETH_SIMULATE_NATIVE_ADDRESS,
+            topics: [TRANSFER_TOPIC, padHex(ALICE, { size: 32 }), padHex(BOB, { size: 32 })],
+            data: encodeAbiParameters([{ type: "uint256" }], [1n]),
+          },
+        ],
+      }),
+    );
+    expect(effects.nativeTransfers).toEqual([]);
+    expect(effects.erc20Transfers).toHaveLength(1);
+  });
+
   it("captures contract-creation tx.value fallback when tx.to is null", () => {
     const value = parseEther("2");
     const effects = extractEffects(
@@ -409,6 +428,22 @@ describe("extractEffects", () => {
     expect(effects.eip7702Delegations).toEqual([
       { account: ALICE, delegate: DELEGATE, source: "stateDiff", attribution: "observed" },
     ]);
+  });
+
+  it("keeps unknown authority evidence separate from observed delegation to the same address", () => {
+    const effects = extractEffects(
+      { ...baseTx, authorizationList: [{ chainId: 1, address: DELEGATE, nonce: 1 }] },
+      baseSim({
+        stateDiffs: [
+          {
+            address: ALICE,
+            postCode: (EIP7702_DELEGATION_PREFIX + DELEGATE.slice(2)) as Hex,
+            storageDiffs: [],
+          },
+        ],
+      }),
+    );
+    expect(effects.eip7702Delegations.map((d) => d.attribution)).toEqual(["observed", "unknown"]);
   });
 
   it("attributes EIP-7702 authorizationList entries to auth.authority when stateDiff is absent", () => {

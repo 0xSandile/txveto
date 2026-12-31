@@ -69,7 +69,7 @@ Backend details for `--backend`
 - `eth_simulateV1` — standard RPC simulation (log + native transfer coverage; does not emit call traces or storage diffs)
 - `anvil` — spawns an ephemeral local Foundry fork
 
-> **Fail-closed capability enforcement:** By default (`allowPartialSimulation: false`), if active policy rules require `callTrace` or `stateDiffs` (such as `denyProxyUpgrade`, `denyDelegateCall`, `warnOnDelegateCall`, `denySelfDestruct`, or `deniedTargets`) and the backend does not provide them (e.g., `eth_simulateV1`), `txveto` emits an `insufficient-simulation-coverage` `BLOCK` finding. Set `allowPartialSimulation: true` only when you intentionally accept partial coverage.
+> **Fail-closed capability enforcement:** By default (`allowPartialSimulation: false`), if active policy rules require `callTrace` or `stateDiffs` (such as `denyProxyUpgrade`, `denyDelegateCall`, `warnOnDelegateCall`, `denySelfDestruct`, or `deniedTargets`) and the backend does not provide them (e.g., `eth_simulateV1`), `txveto` emits an `insufficient-simulation-coverage` `BLOCK` finding. Set `allowPartialSimulation: true` only when you intentionally accept partial coverage. An explicit `severityOverrides["insufficient-simulation-coverage"]` takes precedence even in partial mode. Use `WARN` to report missing evidence or `BLOCK` to require it.
 
 If the provider rejects debug tracing, use a trusted provider supporting both tracers or install Foundry and use `--backend anvil`. Trace pairs require a successful block lookup. A report with `fallbackReason` explains a switch to partial evidence. Logs follow tracer positions where available. Providers omitting positions cannot guarantee nested event order.
 
@@ -110,14 +110,14 @@ try {
         : null;
 
   if (blocked instanceof TxVetoBlockedError) {
-    console.error("Blocked:", blocked.report.findings);
+    console.error(blocked.message);
   } else {
     throw err;
   }
 }
 ```
 
-A local account signs before the transport receives the raw transaction. For a pre-signing decision, call `vetoTransaction({tx, simulator, policy})` on the prepared input and enforce the returned decision before signing. Set `blockOnWarn: true` in the transport to refuse warnings. A policy path is resolved for each inspected request.
+A local account signs before the transport receives the raw transaction. For a pre-signing decision, call `vetoTransaction({tx, simulator, policy})` on the prepared input and enforce the returned decision before signing. Set `blockOnWarn: true` in the transport to refuse warnings. A policy path is resolved for each inspected request. Write inspection honors both the transport signal and the per-request signal. Cancelling either stops a pending write before forwarding. A cancellation after submission cannot undo a broadcast.
 
 ### 3. Local JSON-RPC firewall proxy
 
@@ -130,7 +130,9 @@ txveto proxy \
 
 Point any wallet, script, or agent framework at `http://127.0.0.1:8546` using `Content-Type: application/json`. Read calls pass through untouched; write methods (`eth_sendTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync`, `wallet_sendTransaction`, `wallet_sendCalls`) are simulated and vetoed with JSON-RPC error `-32003` if they violate policy. Both the proxy and the viem transport reject other namespaced `*_send…` methods, including case variants and private submissions, and JSON-RPC batches containing more than one write transaction are rejected fail-closed so earlier writes cannot mutate state for later ones.
 
-The proxy checks the HTTP Host against its configured address and port. A browser Origin must match the proxy URL. Keep it on loopback and restrict access to trusted clients. The proxy loads its policy once at startup. Restart it after changing a file. Use `--block-on-warn` for strict enforcement. The programmatic `upstreamTimeoutMs` defaults to 30 seconds across body reading, inspection, callbacks and forwarding. Each Anvil simulator allows two concurrent forks by default. Configure `anvilOptions.maxConcurrentForks` to change the limit.
+The proxy checks the HTTP Host and port. On loopback it accepts `localhost`, `127.0.0.1` and `[::1]` for requests that reach the listener. A browser Origin must match the request’s HTTP host and port, including the chosen alias. Wildcard binds (`0.0.0.0` or `::`) accept the address of the receiving interface and print a loopback URL for local use. The proxy has no client authentication. Keep it on loopback and restrict access to trusted clients.
+
+The proxy loads its policy once at startup. Restart it after changing a file. Use `--block-on-warn` for strict enforcement. The programmatic `upstreamTimeoutMs` defaults to 30 seconds across body reading, inspection, callbacks and forwarding. The header timeout is capped at the shorter of this setting and 10 seconds. Each Anvil fork runs in a temporary directory with its own Foundry project and ignores caller `FOUNDRY_*` and `DAPP_*` settings. Each simulator allows two concurrent forks by default. Configure `anvilOptions.maxConcurrentForks` to change the limit.
 
 ### Wallet groups and custom simulators
 
@@ -152,8 +154,8 @@ Only declare `nativeTransfers: true` when the adapter supplies complete native t
 - Policy files remain at `version: 1`. JSON reports use `schemaVersion: 2`. Bigints serialize as decimal strings.
 - Inspect `policyName`, `simulation.chainId`, `simulation.blockNumber`, `coverage` and `checks`. Coverage is `complete`, `partial` or `failed`. Each active check reports `passed`, `incomplete`, `WARN` or `BLOCK`. A check can have a finding and still list missing evidence. Explicit partial coverage or a severity override can permit a partial report.
 - `maxGasFeeEth` uses gas limit times maximum fee per gas or legacy gas price. Missing operands produce a finding that blocks by default. Simulated usage cannot establish the maximum. The limit covers execution gas only. It excludes additional rollup data charges.
-- EIP-7702 effects have nullable `account` and an attribution of `observed`, `recovered`, `supplied` or `unknown`. Requested authorizations may be present even when execution reverts. Call effects retain the original delegate opcode.
-- Proxy veto errors include a summary. Use a trusted `onReport` callback for full reports. Treat transaction data and traces as sensitive. See [security and trust boundaries](SECURITY.md).
+- EIP-7702 effects have nullable `account` and an attribution of `observed`, `recovered`, `supplied` or `unknown`. An unknown authority is kept separate from observed accounts even when the delegate matches. Requested authorizations may be present even when execution reverts. Call effects retain the original delegate opcode.
+- Proxy and viem veto errors include a bounded, single-line summary. Structured reports can contain untrusted revert text. Use a trusted `onReport` callback for full reports. Treat transaction data and traces as sensitive. See [security and trust boundaries](SECURITY.md).
 
 ## Built-in Presets
 

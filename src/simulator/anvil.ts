@@ -1,4 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { validateLiveContext } from "../transaction.js";
 import type { SimulationCapabilities, SimulationResult, Simulator, TxInput } from "../types.js";
 import { createDebugTraceSimulator } from "./debug-trace.js";
@@ -250,7 +253,9 @@ export function createAnvilForkSimulator(
     startupTimeoutMs > 2147483647
   )
     throw new RangeError("Invalid Anvil startup timeout");
-  const anvilBinary = options.anvilBinary ?? "anvil";
+  const binary = options.anvilBinary ?? "anvil";
+  // Resolve explicit paths before changing the child's working directory.
+  const anvilBinary = /[\\/]/.test(binary) ? resolve(binary) : binary;
 
   return builtin({
     name: "anvil",
@@ -259,6 +264,7 @@ export function createAnvilForkSimulator(
         return {
           ok: false,
           backend: "anvil",
+          capabilities: ANVIL_CAPABILITIES,
           failure: "cancelled",
           error: "Simulation cancelled",
           logs: [],
@@ -269,6 +275,7 @@ export function createAnvilForkSimulator(
         return {
           ok: false,
           backend: "anvil",
+          capabilities: ANVIL_CAPABILITIES,
           failure: "invalid-transaction",
           error,
           logs: [],
@@ -278,6 +285,7 @@ export function createAnvilForkSimulator(
         return {
           ok: false,
           backend: "anvil",
+          capabilities: ANVIL_CAPABILITIES,
           failure: "rpc",
           error: "Anvil fork concurrency limit reached",
           logs: [],
@@ -285,19 +293,28 @@ export function createAnvilForkSimulator(
         };
       inFlight++;
       let child: ChildProcess | undefined;
+      let workdir: string | undefined;
       const cancel = () => child?.kill("SIGKILL");
       signal?.addEventListener("abort", cancel, { once: true });
       try {
         signal?.throwIfAborted();
         const startedAt = Date.now();
+        workdir = await mkdtemp(join(tmpdir(), "txveto-anvil-"));
+        // Stop Foundry config discovery here, even when tmpdir is inside another project.
+        await writeFile(join(workdir, "foundry.toml"), "[profile.default]\n");
+        const env = Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => !/^(FOUNDRY|DAPP)_/i.test(key)),
+        );
+        signal?.throwIfAborted();
         const spawnError = await new Promise<Error | undefined>((resolve) => {
           const proc = spawn(
             anvilBinary,
             ["--fork-url", "txveto", "--host", "127.0.0.1", "--port", "0", "--color", "never"],
             {
               // Resolve the URL in Foundry without exposing credentials in argv.
+              cwd: workdir,
               env: {
-                ...process.env,
+                ...env,
                 // biome-ignore lint/suspicious/noTemplateCurlyInString: Foundry expands the placeholder in the child process.
                 FOUNDRY_RPC_ENDPOINTS: '{txveto="${TXVETO_FORK_RPC}"}',
                 TXVETO_FORK_RPC: rpcUrl,
@@ -364,8 +381,12 @@ export function createAnvilForkSimulator(
         };
       } finally {
         signal?.removeEventListener("abort", cancel);
-        if (child?.pid) await stopAnvil(child);
-        inFlight--;
+        try {
+          if (child?.pid) await stopAnvil(child);
+        } finally {
+          inFlight--;
+          if (workdir) await rm(workdir, { recursive: true, force: true, maxRetries: 2 });
+        }
       }
     },
   });

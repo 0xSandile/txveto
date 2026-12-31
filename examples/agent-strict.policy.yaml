@@ -4,6 +4,8 @@ name: strict-agent
 failOpen: false
 rules:
   allowRevert: false
+  # An explicit insufficient-simulation-coverage severity takes precedence.
+  allowPartialSimulation: false
   maxEthOut: "0.1"
   denyUnlimitedApproval: true
   denyApprovalForAll: true

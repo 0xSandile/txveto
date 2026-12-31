@@ -18,6 +18,6 @@ for version in "$minimum" "$current"; do
     echo '{"private":true}' > package.json
     npm install --ignore-scripts --no-fund --no-audit "$temp/$archive" "viem@$version"
     node consumer.mjs
-    "$tsc" --noEmit --strict --exactOptionalPropertyTypes --target es2022 --module nodenext --skipLibCheck consumer.mts
+    "$tsc" --noEmit --strict --exactOptionalPropertyTypes --target es2022 --module nodenext consumer.mts
   )
 done

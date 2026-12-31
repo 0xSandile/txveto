@@ -3,16 +3,20 @@ import { extractEffects } from "./extractor/index.js";
 import { evaluatePolicy } from "./policy/evaluator.js";
 import type { PolicyConfig } from "./policy/schema.js";
 import { backendName, isBuiltin, parseEvidence } from "./simulator/evidence.js";
+import { terminal } from "./terminal.js";
 import { validateContext } from "./transaction.js";
 import type { SimulationResult, Simulator, TxInput, VetoReport } from "./types.js";
 
 export function reportReasons(report: VetoReport) {
-  return (
-    report.findings
-      .filter((f) => f.severity === report.decision)
-      .map((f) => `${f.rule}: ${f.message}`)
-      .join("; ") || report.decision
-  );
+  // Bound the public exception and RPC summary independently of the structured report.
+  let summary = "";
+  for (const finding of report.findings) {
+    if (finding.severity !== report.decision) continue;
+    if (summary) summary += "; ";
+    summary += `${finding.rule}: ${finding.message.slice(0, 1025)}`;
+    if (summary.length > 1024) return `${terminal(summary.slice(0, 1023))}…`;
+  }
+  return terminal(summary) || report.decision;
 }
 
 export function shouldBlock(report: VetoReport, blockOnWarn = false) {
@@ -46,10 +50,18 @@ export async function inspectTransaction(
   let simulation: SimulationResult;
   const error = validateContext(tx);
   if (error) simulation = failure(simulator, "invalid-transaction", error);
+  else if (signal?.aborted) simulation = failure(simulator, "cancelled", "Simulation cancelled");
   else {
+    let snapshot: TxInput;
+    try {
+      snapshot = structuredClone(tx);
+    } catch {
+      const invalid = failure(simulator, "invalid-transaction", "Transaction is not cloneable");
+      return evaluatePolicy(tx, invalid, extractEffects(tx, invalid), policy);
+    }
     try {
       signal?.throwIfAborted();
-      const raw = await simulator.simulate(structuredClone(tx), signal);
+      const raw = await simulator.simulate(snapshot, signal);
       if (isBuiltin(simulator)) simulation = raw;
       else if (
         raw?.ok === false &&

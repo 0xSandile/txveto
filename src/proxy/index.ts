@@ -8,6 +8,7 @@ import {
   type SimulatorBackendOption,
 } from "../simulator/index.js";
 import type { Simulator, VetoReport } from "../types.js";
+import { acceptsAuthority, hostname, listenName } from "./authority.js";
 import { handleSingleOrBatch, type JsonRpcRequest, UpstreamRpcError } from "./batch.js";
 
 export type ProxyServerOptions = {
@@ -159,17 +160,25 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Run
     });
 
   const shutdown = new AbortController();
-  const hostname = host.includes(":") ? `[${host}]` : host;
+  const bind = hostname(host);
   const server = http.createServer(
-    { headersTimeout: 10000, requestTimeout: 30000, connectionsCheckingInterval: 1000 },
+    {
+      headersTimeout: Math.min(10_000, upstreamTimeoutMs),
+      requestTimeout: 30000,
+      connectionsCheckingInterval: 1000,
+    },
     async (req, res) => {
-      const authority =
-        hostname.toLowerCase() + (req.socket.localPort === 80 ? "" : `:${req.socket.localPort}`);
-      const origin = req.headers.origin;
       const rejectBody = { closeConnection: true, onFinish: () => req.destroy() };
       if (
-        req.headers.host?.toLowerCase() !== authority ||
-        (origin !== undefined && origin !== `http://${authority}`)
+        req.headersDistinct.host?.length !== 1 ||
+        (req.headersDistinct.origin?.length ?? 0) > 1 ||
+        !acceptsAuthority(
+          bind,
+          req.socket.localAddress,
+          req.socket.localPort,
+          req.headers.host,
+          req.headers.origin,
+        )
       ) {
         sendJson(
           res,
@@ -305,14 +314,19 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Run
           const failure = signal.aborted
             ? new UpstreamRpcError("Request deadline exceeded", 502)
             : (err as UpstreamRpcError);
-          sendJson(res, failure.statusCode, {
-            jsonrpc: "2.0",
-            id: singleRequestId,
-            error: {
-              code: -32603,
-              message: `Upstream RPC error: ${failure.message}`,
+          sendJson(
+            res,
+            failure.statusCode,
+            {
+              jsonrpc: "2.0",
+              id: singleRequestId,
+              error: {
+                code: -32603,
+                message: `Upstream RPC error: ${failure.message}`,
+              },
             },
-          });
+            { closeConnection: signal.aborted },
+          );
         } else {
           sendJson(res, 500, {
             jsonrpc: "2.0",
@@ -344,7 +358,7 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Run
   return {
     host,
     port: addr.port,
-    url: `http://${hostname}:${addr.port}`,
+    url: `http://${listenName(host)}:${addr.port}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
         shutdown.abort();

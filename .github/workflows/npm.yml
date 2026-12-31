@@ -93,7 +93,6 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-          registry-url: https://registry.npmjs.org
       - name: Verify package digest
         env:
           DIGEST: ${{ needs.pack.outputs.digest }}
@@ -101,4 +100,9 @@ jobs:
       - name: Publish approved tarball
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish ./txveto.tgz --ignore-scripts --provenance --access public --tag latest
+        run: |
+          if [[ -n "$NODE_AUTH_TOKEN" ]]; then
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/txveto.npmrc"
+            echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          fi
+          npm publish ./txveto.tgz --registry=https://registry.npmjs.org --ignore-scripts --provenance --access public --tag latest

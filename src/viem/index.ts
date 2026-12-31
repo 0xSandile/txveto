@@ -23,13 +23,19 @@ export function createTxVetoTransport(upstream: Transport, options: TxVetoGuardO
       value: inner.value,
       async request(args, opts) {
         if (!isWriteMethod(args.method)) return inner.request(args, opts);
+        const signal =
+          options.signal && opts?.signal
+            ? AbortSignal.any([options.signal, opts.signal])
+            : (options.signal ?? opts?.signal);
+        signal?.throwIfAborted();
         // Policy callbacks may run asynchronously. Forward the same snapshot we inspected.
         const snapshot = structuredClone(args);
         const req = snapshot as { method: string; params?: unknown };
-        const report = await inspectRpcWriteMethod(req.method, req.params, options);
+        const report = await inspectRpcWriteMethod(req.method, req.params, { ...options, signal });
+        signal?.throwIfAborted();
         if (report && shouldBlock(report, options.blockOnWarn))
           throw new TxVetoBlockedError(report);
-        return inner.request(snapshot, opts);
+        return inner.request(snapshot, signal ? { ...opts, signal } : opts);
       },
     };
   };

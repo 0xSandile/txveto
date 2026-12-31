@@ -7,6 +7,7 @@ import { configure, rulesets } from "../integration/configure-github.mjs";
 
 const sha = "a".repeat(40);
 const env = {
+  GITHUB_SHA: sha,
   GITHUB_EVENT_NAME: "workflow_dispatch",
   GITHUB_REF: "refs/heads/main",
   GITHUB_REPOSITORY: "0xSandile/txveto",
@@ -14,6 +15,7 @@ const env = {
 };
 const owner = { login: "0xSandile", id: 1 };
 const settings = {
+  can_admins_bypass: false,
   deployment_branch_policy: { custom_branch_policies: true },
   protection_rules: [
     { type: "required_reviewers", reviewers: [{ type: "User", reviewer: owner }] },
@@ -26,17 +28,18 @@ const release = {
   prerelease: false,
   published_at: "2026-12-31T00:00:00Z",
 };
-const runs = { workflow_runs: [{ head_sha: sha, conclusion: "success" }] };
+const success = { head_sha: sha, conclusion: "success", status: "completed" };
+const runs = { workflow_runs: [{ ...success, id: 123, run_attempt: 2 }] };
+const jobs = ["verify (22)", "verify (24)", "Dependency audit", "CodeQL analysis"].map((name) => ({
+  ...success,
+  name,
+}));
 function verify(options = {}) {
   const git = (command, ...args) => {
     if (command === "rev-parse") {
+      if (args[1] === "HEAD") return options.head ?? sha;
       expect(args).toContain("refs/tags/v0.3.0^{commit}");
       return sha;
-    }
-    if (command === "merge-base") {
-      expect(args).toEqual(["--is-ancestor", sha, "HEAD"]);
-      if (options.unmerged) throw Error("unmerged");
-      return "";
     }
     expect(args[0]).toBe(`${sha}:package.json`);
     return JSON.stringify({ name: "txveto", version: "0.3.0", ...options.pkg });
@@ -45,6 +48,8 @@ function verify(options = {}) {
     if (path === "releases/tags/v0.3.0") return { ...release, ...options.release };
     if (path === "environments/npm") return options.settings ?? settings;
     if (path === "environments/npm/deployment-branch-policies") return options.branches ?? branches;
+    if (path === "actions/runs/123/attempts/2/jobs?per_page=100")
+      return { jobs: options.jobs ?? jobs };
     expect(path).toContain(`branch=main&event=push&head_sha=${sha}`);
     return options.runs ?? runs;
   };
@@ -61,7 +66,20 @@ it.each([
   { env: { VERSION: "00.3.0" } },
   { pkg: { version: "0.4.0" } },
   { pkg: { name: "other" } },
-  { unmerged: true },
+  { head: "b".repeat(40) },
+  { env: { GITHUB_SHA: "b".repeat(40) } },
+  { env: { GITHUB_SHA: undefined } },
+  { jobs: jobs.slice(0, 2) },
+  { jobs: [...jobs, jobs[0]] },
+  ...jobs.flatMap((job, i) =>
+    ["skipped", "cancelled", "failure"].map((conclusion) => ({
+      jobs: jobs.with(i, { ...job, conclusion }),
+    })),
+  ),
+  { jobs: jobs.with(0, { ...jobs[0], head_sha: "b".repeat(40) }) },
+  { settings: { ...settings, can_admins_bypass: true } },
+  { settings: { ...settings, can_admins_bypass: undefined } },
+  { settings: { ...settings, protection_rules: undefined } },
   { release: { draft: true } },
   { release: { prerelease: true } },
   { release: { tag_name: "v0.1.0" } },
@@ -94,6 +112,11 @@ it("keeps release events separate from npm and requires approval", () => {
   expect(workflow.jobs.publish.environment).toBe("npm");
   expect(workflow.jobs.publish.needs).toEqual(["verify", "pack"]);
   expect(workflow.jobs.pack.permissions?.["id-token"]).toBeUndefined();
+  expect(workflow.jobs.publish.permissions["id-token"]).toBe("write");
+  expect(workflow.jobs.publish.steps.at(-1).run).toContain('if [[ -n "$NODE_AUTH_TOKEN" ]]');
+  expect(workflow.jobs.publish.steps.at(-1).run).toContain("--provenance");
+  for (const job of [workflow.jobs.verify, workflow.jobs.publish])
+    expect(job.steps.some((step) => step.run === "node integration/check-release.mjs")).toBe(true);
 });
 it("checks every destination in a pre-push batch", () => {
   const zeros = "0".repeat(40);
@@ -133,13 +156,18 @@ it("creates the protections once and verifies subsequent runs without overwritin
   api.mockClear();
   configure(api);
   expect(api.mock.calls.every((call) => call.length === 1)).toBe(true);
+  for (const can_admins_bypass of [true, undefined]) {
+    state.set("/environments/npm", { ...settings, can_admins_bypass });
+    expect(() => configure(api)).toThrow("administrator bypass");
+  }
+  state.set("/environments/npm", settings);
   const main = state.get("/rulesets/1");
   expect(main.rules).toEqual(rulesets[0].rules);
   main.enforcement = "disabled";
   expect(() => configure(api)).toThrow("Review existing ruleset");
 });
 
-it("requires all CI jobs and the separate CodeQL result on main", () => {
+it("requires all CI jobs and the separate CodeQL result for PRs to main", () => {
   const workflow = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
   const { verify, audit, codeql } = workflow.jobs;
   const contexts = rulesets[0].rules.find((r) => r.type === "required_status_checks").parameters;
