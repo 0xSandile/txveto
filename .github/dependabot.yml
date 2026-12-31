@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Skip new releases before pnpm resolves the lockfile. Security updates are exempt.
+    cooldown:
+      default-days: 1
     groups:
       compatible-updates:
         update-types: [minor, patch]
