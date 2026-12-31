@@ -1,6 +1,6 @@
 {
   "name": "txveto",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local EVM transaction simulation and declarative policy firewall for AI agents, multisigs, and CI.",
   "type": "module",
   "license": "MIT",

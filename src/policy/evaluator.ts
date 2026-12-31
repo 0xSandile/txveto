@@ -218,7 +218,10 @@ export function evaluatePolicy(
         { backend: simulation.backend, failOpen: policy.failOpen },
       );
     }
-  } else if (!rules.allowPartialSimulation && affectedRules.length > 0) {
+  } else if (
+    affectedRules.length > 0 &&
+    (!rules.allowPartialSimulation || rules.severityOverrides?.["insufficient-simulation-coverage"])
+  ) {
     push(
       "insufficient-simulation-coverage",
       "BLOCK",
@@ -232,7 +235,7 @@ export function evaluatePolicy(
     push(
       "tx-reverted",
       "BLOCK",
-      `Transaction reverted in simulation: ${effects.revertReason ?? "execution reverted"}`,
+      `Transaction reverted in simulation: ${effects.revertReason || "execution reverted"}`,
       { revertReason: effects.revertReason },
     );
   }

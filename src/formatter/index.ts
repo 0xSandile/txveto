@@ -1,6 +1,6 @@
-import { stripVTControlCharacters } from "node:util";
 import pc from "picocolors";
 import { formatEther } from "viem";
+import { terminal } from "../terminal.js";
 import type { VetoReport } from "../types.js";
 
 function abbreviate(addr: string): string {
@@ -21,10 +21,6 @@ export function toJsonSafe<T>(value: T): unknown {
 
 export function serializeReportJson(report: VetoReport): string {
   return JSON.stringify(report, bigIntReplacer, 2);
-}
-
-function terminal(value: string) {
-  return stripVTControlCharacters(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
 }
 
 export function formatReport(

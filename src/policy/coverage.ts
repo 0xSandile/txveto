@@ -67,7 +67,7 @@ export function planChecks(tx: TxInput, sim: SimulationResult, rules: PolicyRule
     if (
       tx.gas === undefined ||
       tx.gas < 21000n ||
-      (sim.gasUsed !== undefined && sim.gasUsed > tx.gas)
+      (sim.ok && sim.gasUsed !== undefined && sim.gasUsed > tx.gas)
     )
       missingFees.push("gas");
     if (tx.maxFeePerGas === undefined && tx.gasPrice === undefined)

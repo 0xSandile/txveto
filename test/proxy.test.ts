@@ -5,6 +5,7 @@ import { encodeAbiParameters, maxUint256, padHex, parseEther, toHex } from "viem
 import { privateKeyToAccount } from "viem/accounts";
 import { afterEach, describe, expect, it } from "vitest";
 import { APPROVAL_TOPIC, getPreset } from "../src/index.js";
+import { acceptsAuthority, hostname, listenName } from "../src/proxy/authority.js";
 import { startProxyServer } from "../src/proxy/index.js";
 import type { Address, Simulator, VetoReport } from "../src/types.js";
 
@@ -479,6 +480,81 @@ describe("proxy request boundaries", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
+  it("requires an exact origin and bound port for each accepted host", async () => {
+    const proxy = await startProxyServer(config);
+    const status = (host: string, origin: string) =>
+      new Promise<number | undefined>((resolve, reject) => {
+        http
+          .request(
+            proxy.url,
+            { method: "POST", headers: { host, origin, "content-type": "application/json" } },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode);
+            },
+          )
+          .on("error", reject)
+          .end("[]");
+      });
+    try {
+      const alias = `localhost:${proxy.port}`;
+      const literal = `127.0.0.1:${proxy.port}`;
+      const reference = await status(literal, proxy.url);
+      expect(reference).not.toBe(403);
+      expect(await status(alias, `HTTP://LOCALHOST:${proxy.port}`)).toBe(reference);
+      expect(await status(alias, proxy.url)).toBe(403);
+      expect(await status(literal, `${proxy.url}/`)).toBe(403);
+      expect(await status("localhost:1", "http://localhost:1")).toBe(403);
+    } finally {
+      await proxy.close();
+    }
+  });
+  it("uses the receiving interface for wildcard binds and handles IPv6 and port 80", () => {
+    expect(listenName("::")).toBe("[::1]");
+    expect(acceptsAuthority("[::]", "fe80::1%eth0", 80, "[fe80::1]", undefined)).toBe(false);
+    expect(listenName("0.0.0.0")).toBe("127.0.0.1");
+    expect(acceptsAuthority("0.0.0.0", "192.0.2.1", 80, "192.0.2.1:80", "http://192.0.2.1")).toBe(
+      true,
+    );
+    expect(acceptsAuthority("0.0.0.0", "192.0.2.1", 80, "localhost", undefined)).toBe(false);
+    expect(acceptsAuthority("0.0.0.0", "192.0.2.1", 80, "0.0.0.0", undefined)).toBe(false);
+    expect(
+      acceptsAuthority(hostname("::"), "::ffff:192.0.2.1", 81, "192.0.2.1:81", undefined),
+    ).toBe(true);
+    expect(acceptsAuthority(hostname("::"), "::1", 81, "[::1]:81", "http://[::1]:81")).toBe(true);
+    expect(
+      acceptsAuthority("example.com", "192.0.2.1", 80, "example.com", "https://example.com"),
+    ).toBe(false);
+  });
+  it("closes in-flight keep-alive connections on shutdown", async () => {
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const proxy = await startProxyServer({
+      ...config,
+      simulator: {
+        name: "custom",
+        async simulate() {
+          started();
+          return new Promise<never>(() => {});
+        },
+      },
+    });
+    const pending = post(proxy.url, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "eth_sendTransaction",
+      params: [{ from: ALICE, to: USDC }],
+    });
+    await ready;
+    const closing = proxy.close();
+    const response = await pending;
+    expect(response.status).toBe(502);
+    expect(response.headers.get("connection")).toBe("close");
+    await response.text();
+    await closing;
+  });
   it("limits body size, checks Host and Origin and closes unfinished HTTP connections", async () => {
     await expect(startProxyServer({ ...config, maxBodyBytes: NaN })).rejects.toThrow("body size");
     const proxy = await startProxyServer(config);

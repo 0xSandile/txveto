@@ -32,7 +32,7 @@ Build before running Vitest so the distribution and CLI checks use fresh bundles
 Run these from the repository root after building.
 
 - `pnpm run test:anvil` needs Anvil on PATH. CI uses Foundry 1.7.1. The test creates a disposable chain bound to loopback and forks that local chain. It checks fee context, native transfers, reverts, event logs, proxy storage changes and the HTTP proxy. It needs no funded wallet or external chain.
-- `pnpm run test:package` needs Bash, npm and registry access. It installs a local tarball into temporary projects at the minimum and development viem versions. It loads all public entry points, runs the installed demo, and signs and decodes four transaction types offline using temporary test accounts. It also type-checks a consumer and verifies cancellation and write rejection through the installed API.
+- `pnpm run test:package` needs Bash, npm and registry access. It installs a local tarball into temporary projects at the minimum and development viem versions. It checks declarations without `skipLibCheck`, loads all public entry points, runs the installed demo, and signs and decodes four transaction types offline using temporary test accounts. It also type-checks a consumer and verifies cancellation and write rejection through the installed API.
 
 ## Reviewing changes
 
@@ -61,11 +61,13 @@ node integration/configure-github.mjs --apply
 
 The script creates two active rulesets with no bypass actors. Main requires a PR with resolved conversations, an up-to-date branch, and the four CI jobs plus the separate CodeQL findings check. Direct pushes, force pushes and deletion are blocked. Version tags matching `v*` may be created but cannot be moved or deleted. The sole maintainer can merge without another approver. Increase the approval count when another reviewer joins.
 
-The script also configures an `npm` environment restricted to main with the owner as required reviewer. The owner may approve their own manual run. Conflicting settings require manual review. Check Settings → Rules → Rulesets and Settings → Environments before relying on enforcement.
+The script also configures an `npm` environment restricted to main with the owner as required reviewer and administrator bypass disabled. The owner may approve their own manual run. Conflicting settings require manual review. Check Settings → Rules → Rulesets and Settings → Environments before relying on enforcement.
 
 ## Release procedure
 
 1. Submit the version and changelog update through a PR. After merging, confirm that CI passed on the exact main commit. Review `npm pack --dry-run`.
 2. When a release is requested, create a fresh annotated tag `vX.Y.Z` matching the package version. Push that tag and explicitly publish the GitHub Release using the verified tag. Neither action starts the new npm workflow. Keep the legacy automatic publisher disabled.
 3. Only when npm publication is separately requested, select **Manual npm publication** in Actions, choose **main** and enter the version without the v prefix. Configure npm trusted publishing for `npm.yml` and the `npm` environment, or use an environment-scoped `NPM_TOKEN`.
-4. The workflow requires a published stable GitHub Release, matching package and tag, successful main CI for the tagged commit, and an existing approval policy. It builds from that commit and checks the installed package. Review the version and artifact before approving the environment deployment. The publish job verifies the tag and archive digest again before publishing with provenance to npm’s latest channel.
+4. Dispatch while the tag still points to the tip of main. The workflow checks that the tag, checkout and dispatch commit match so npm provenance identifies the source used to pack the tarball. If main advances before dispatch, prepare a new version and tag. Never move a published tag.
+5. The workflow requires a published stable GitHub Release, a matching package version and owner approval with administrator bypass disabled. The latest push CI attempt for the release commit must pass both Node jobs, Dependency audit and CodeQL analysis. Rerun all jobs if a partial retry omitted any of them. The separate CodeQL findings check runs on PRs.
+6. The workflow builds from the verified commit and checks the installed package. Review the version and artifact before approving the environment deployment. The publish job verifies the tag and archive digest again before publishing with provenance to npm’s latest channel.

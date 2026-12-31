@@ -116,7 +116,7 @@ export function extractEffects(tx: TxInput, sim: SimulationResult): TransactionE
   const { nativeTransfers, erc20Transfers, erc721Transfers, erc1155Transfers, approvals } =
     decodeLogs(
       committed ? sim.logs : [],
-      sim.backend === "eth_simulateV1" || sim.capabilities?.nativeTransfers === true,
+      sim.capabilities?.nativeTransfers ?? sim.backend === "eth_simulateV1",
       touched,
     );
 
@@ -193,6 +193,7 @@ export function extractEffects(tx: TxInput, sim: SimulationResult): TransactionE
   // Inspect EIP-7702 authorizationList on the transaction itself
   if (tx.authorizationList) {
     for (const auth of tx.authorizationList) {
+      // A matching delegate alone cannot identify an unknown authority. Keep both sources.
       const account = auth.authority ? normalizeAddress(auth.authority) : null;
       const delegate = normalizeAddress(auth.address);
       if (delegate === ZERO_ADDRESS) continue;
@@ -211,7 +212,9 @@ export function extractEffects(tx: TxInput, sim: SimulationResult): TransactionE
 
   return {
     reverted: sim.ok && !committed,
-    ...(sim.ok && !committed ? { revertReason: sim.revertReason ?? sim.callTrace?.error } : {}),
+    ...(sim.ok && !committed
+      ? { revertReason: sim.revertReason || sim.callTrace?.error || "execution reverted" }
+      : {}),
     nativeTransfers,
     erc20Transfers,
     erc721Transfers,

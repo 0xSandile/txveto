@@ -2,7 +2,25 @@
 
 All notable changes to `txveto` will be documented in this file.
 
-## 0.3.0
+## [0.3.1](https://github.com/0xSandile/txveto/compare/v0.3.0...v0.3.1) - 2026-12-31
+
+### Policy and integration changes
+
+- Honor explicit `insufficient-simulation-coverage` overrides in partial mode. The default presets still require complete evidence.
+- Respect cancellation during viem write inspection and callbacks. Reject invalid access lists, classify uncloneable transactions as input errors and check wallet group support before processing calls.
+- Treat an undefined wallet data suffix as absent. Respect explicit native transfer capability flags and keep unknown delegation authorities distinct.
+- Bound and sanitize veto summaries. Preserve full structured evidence and provide a fallback for empty revert reasons.
+- Accept loopback Host aliases with matching browser origins. Check the receiving address for wildcard binds and close interrupted HTTP requests.
+- Isolate Anvil forks from caller project settings and report backend capabilities consistently.
+
+### Release checks
+
+- Require pull requests and CI checks for main, protect published version tags and separate manual npm publication from GitHub Releases.
+- Run coverage, dependency audits and CodeQL in CI. Give routine npm updates a one-day Dependabot cooldown.
+- Match the release tag to the dispatch commit and verify all four push CI jobs and the protected npm environment. Configure registry token authentication only when a token is supplied.
+- Check both packed consumers with declaration checking enabled. Verify allowed transfers and isolation against a local Anvil chain.
+
+## [0.3.0](https://github.com/0xSandile/txveto/compare/v0.2.0...v0.3.0) - 2026-12-31
 
 ### Migration
 

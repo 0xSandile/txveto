@@ -60,7 +60,7 @@ test("local Anvil backend parity", { timeout: 60000 }, async (t) => {
     await rpc("anvil_setCode", [contract, code]);
     await rpc("evm_mine");
   }
-  await t.test("bounded transfer, partial coverage and proxy read", async () => {
+  await t.test("bounded transfer, partial coverage and proxy reads and writes", async () => {
     for (const backend of ["auto", "debug_traceCall", "eth_simulateV1", "anvil"]) {
       const result = await check(backend, tx);
       assert.ok(result.simulation.ok, result.simulation.error);
@@ -75,6 +75,10 @@ test("local Anvil backend parity", { timeout: 60000 }, async (t) => {
     });
     try {
       assert.equal(Number(await rpc("eth_chainId", [], proxy.url)), chainId);
+      const before = BigInt(await rpc("eth_getBalance", [to, "latest"]));
+      const hash = await rpc("eth_sendTransaction", [{ from, to, value: "0x1" }], proxy.url);
+      assert.equal((await rpc("eth_getTransactionReceipt", [hash])).status, "0x1");
+      assert.equal(BigInt(await rpc("eth_getBalance", [to, "latest"])), before + 1n);
       const blocked = await fetch(proxy.url, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -90,6 +94,24 @@ test("local Anvil backend parity", { timeout: 60000 }, async (t) => {
       assert.ok(error.data.checks.some((c) => c.rule === "max-eth-out" && c.status === "BLOCK"));
     } finally {
       await proxy.close();
+    }
+  });
+  await t.test("fork ignores a broken Foundry project and explicit config", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "txveto-project-"));
+    const cwd = process.cwd();
+    const previous = process.env.FOUNDRY_CONFIG;
+    try {
+      const project = join(dir, "foundry.toml");
+      await writeFile(project, "[invalid");
+      process.chdir(dir);
+      process.env.FOUNDRY_CONFIG = project;
+      const result = await make("anvil").simulate(tx);
+      assert.ok(result.ok, result.error);
+    } finally {
+      process.chdir(cwd);
+      if (previous === undefined) delete process.env.FOUNDRY_CONFIG;
+      else process.env.FOUNDRY_CONFIG = previous;
+      await rm(dir, { recursive: true, force: true });
     }
   });
   await t.test("legacy and dynamic fee traces agree with direct RPC", async () => {
@@ -185,11 +207,14 @@ setInterval(()=>{},1000);
     await waitForStartup();
     const second = await simulator.simulate(tx);
     assert.match(second.error, /concurrency limit/);
+    assert.deepEqual(second.capabilities, { callTrace: true, stateDiffs: true });
   } finally {
     controller.abort();
   }
   assert.equal((await pending).failure, "cancelled");
-  assert.equal((await simulator.simulate(tx, controller.signal)).failure, "cancelled");
+  const cancelled = await simulator.simulate(tx, controller.signal);
+  assert.equal(cancelled.failure, "cancelled");
+  assert.deepEqual(cancelled.capabilities, { callTrace: true, stateDiffs: true });
   for (const signal of ["SIGINT", "SIGTERM"]) {
     const child = spawn(
       process.execPath,

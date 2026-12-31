@@ -217,7 +217,11 @@ export function createProgram(): Command {
     .command("proxy")
     .description("Start a local JSON-RPC firewall proxy in front of an upstream RPC")
     .requiredOption("--rpc <url>", "Upstream EVM JSON-RPC URL")
-    .option("--host <host>", "Host interface to bind", "127.0.0.1")
+    .option(
+      "--host <host>",
+      "Bind address (wildcards expose the proxy on all interfaces)",
+      "127.0.0.1",
+    )
     .option("--port <port>", "Port to listen on", "8546")
     .option("--policy <file>", "Path to YAML policy file")
     .option("--preset <name>", `Built-in preset (${PRESET_NAMES.join(" | ")})`)

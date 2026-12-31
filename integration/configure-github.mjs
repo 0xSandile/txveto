@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { requiredJobs } from "./ci-jobs.mjs";
 
 // Explicitly scope this one-time setup to the upstream repository.
 const repo = "0xSandile/txveto";
 const owner = "0xSandile";
-const checks = ["verify (22)", "verify (24)", "Dependency audit", "CodeQL analysis"];
 const base = { enforcement: "active", bypass_actors: [] };
 export const rulesets = [
   {
@@ -31,7 +31,7 @@ export const rulesets = [
           strict_required_status_checks_policy: true,
           // GitHub Actions reports job completion. Advanced Security reports the findings separately.
           required_status_checks: [
-            ...checks.map((context) => ({ context, integration_id: 15368 })),
+            ...requiredJobs.map((context) => ({ context, integration_id: 15368 })),
             { context: "CodeQL", integration_id: 57789 },
           ],
         },
@@ -80,13 +80,16 @@ export function configure(api) {
   };
   if (!hasEnvironment) api("/environments/npm", "PUT", settings);
   const env = api("/environments/npm");
-  const review = env.protection_rules.find((rule) => rule.type === "required_reviewers");
+  const review = env.protection_rules?.find((rule) => rule.type === "required_reviewers");
   if (
+    env.can_admins_bypass !== false ||
     !env.deployment_branch_policy?.custom_branch_policies ||
     review?.reviewers?.length !== 1 ||
     !review.reviewers.some((r) => r.type === "User" && r.reviewer.id === repository.owner.id)
   )
-    throw new Error("Review the existing npm environment and require owner approval");
+    throw new Error(
+      "Review the existing npm environment and require owner approval without administrator bypass",
+    );
   const path = "/environments/npm/deployment-branch-policies";
   let policies = api(path);
   if (policies.total_count === 0) {
@@ -114,7 +117,7 @@ function matches(actual, expected) {
   return actual === expected;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     if (process.argv[2] === "--apply") configure(request);
     else console.log(JSON.stringify(rulesets, null, 2));
