@@ -330,3 +330,42 @@ describe("wallet groups", () => {
     expect(report?.findings.map((f) => f.rule)).toEqual(["max-eth-out", "max-token-out"]);
   });
 });
+
+describe("RPC edge cases", () => {
+  it("allows failed calls without logs and requires positive evidence on success", async () => {
+    const result = (call: object) =>
+      simulatorFor(
+        () => [{ number: "0x10", calls: [{ gasUsed: "0x5208", ...call }] }],
+        "eth_simulateV1",
+      ).simulate(tx);
+    expect(await result({ status: "0x0", error: { code: 3 } })).toMatchObject({
+      ok: true,
+      revertReason: "execution reverted",
+      logs: [],
+    });
+    expect(await result({ status: "0x1", error: null, logs: [] })).toMatchObject({
+      ok: true,
+      logs: [],
+    });
+    for (const logs of [undefined, null])
+      expect((await result({ status: "0x1", logs })).failure).toBe("invalid-response");
+  });
+  it("rejects partially positioned logs", async () => {
+    const log = { address: token, topics: [], data: "0x" };
+    const sim = simulatorFor((method, params) =>
+      method === "eth_blockNumber"
+        ? "0x1"
+        : (params[2] as { tracer: string }).tracer === "prestateTracer"
+          ? { pre: {}, post: {} }
+          : { ...tx, type: "CALL", logs: [log, { ...log, position: 5 }] },
+    );
+    expect((await sim.simulate(tx)).failure).toBe("invalid-response");
+  });
+  it("prevents unsigned authorizations from reaching live RPC", async () => {
+    const r = await simulatorFor(() => {
+      throw new Error("unexpected RPC");
+    }).simulate({ ...tx, authorizationList: [{ address: token, nonce: 0, chainId: 1 }] });
+    expect(r.failure).toBe("invalid-transaction");
+    expect(r.failedMethod).toBeUndefined();
+  });
+});

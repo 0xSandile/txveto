@@ -98,7 +98,11 @@ describe("simulators", () => {
     expect(result.ok).toBe(true);
     expect(result.revertReason).toBeUndefined();
     expect(result.backend).toBe("eth_simulateV1");
-    expect(result.capabilities).toEqual({ callTrace: false, stateDiffs: false });
+    expect(result.capabilities).toEqual({
+      callTrace: false,
+      stateDiffs: false,
+      nativeTransfers: true,
+    });
     expect(result.blockNumber).toBe(16n);
     expect(result.gasUsed).toBe(21_000n);
     expect(result.logs).toHaveLength(2);
@@ -127,7 +131,11 @@ describe("simulators", () => {
     const sim = createEthSimulateSimulator(client);
     const result = await sim.simulate(tx);
     expect(result.ok).toBe(false);
-    expect(result.capabilities).toEqual({ callTrace: false, stateDiffs: false });
+    expect(result.capabilities).toEqual({
+      callTrace: false,
+      stateDiffs: false,
+      nativeTransfers: true,
+    });
     expect(result.error).toContain("request failed");
     expect(result.error).not.toContain("RPC node offline");
   });
@@ -305,7 +313,7 @@ describe("simulators", () => {
     const res1 = await autoSim1.simulate(tx);
     expect(res1.ok).toBe(true);
     expect(res1.backend).toBe("debug_traceCall");
-    expect(autoSim1.name).toBe("debug_traceCall");
+    expect(autoSim1.name).toBe("auto");
     expect(seenMethods).not.toContain("eth_simulateV1");
 
     // Fallback on viem MethodNotFoundRpcError (spaces around '/') and MethodNotSupportedRpcError (-32004)
@@ -338,8 +346,12 @@ describe("simulators", () => {
       const res2 = await autoSim2.simulate(tx);
       expect(res2.ok).toBe(true);
       expect(res2.backend).toBe("eth_simulateV1");
-      expect(res2.capabilities).toEqual({ callTrace: false, stateDiffs: false });
-      expect(autoSim2.name).toBe("eth_simulateV1");
+      expect(res2.capabilities).toEqual({
+        callTrace: false,
+        stateDiffs: false,
+        nativeTransfers: true,
+      });
+      expect(autoSim2.name).toBe("auto");
     }
   });
 

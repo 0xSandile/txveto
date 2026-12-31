@@ -1,4 +1,6 @@
+import { once } from "node:events";
 import http from "node:http";
+import { connect } from "node:net";
 import { encodeAbiParameters, maxUint256, padHex, parseEther, toHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { afterEach, describe, expect, it } from "vitest";
@@ -205,6 +207,12 @@ describe("local JSON-RPC proxy", () => {
     // 5. Unsupported write/submission methods blocked by default
     for (const deniedMethod of [
       "personal_sendTransaction",
+      "ETH_sendTransaction",
+      "mev_sendOrder",
+      "eth_sendMevBundle",
+      "bundler_sendUserOperation",
+      "anvil_sendUnsignedTransaction",
+      "wallet_sendPreparedCalls",
       "eth_sendPrivateTransaction",
       "eth_sendPrivateRawTransaction",
       "eth_sendBundle",
@@ -456,6 +464,119 @@ describe("proxy request lifetime and diagnostics", () => {
         expect(text).not.toContain(marker);
         expect(text).toContain("401");
       }
+    } finally {
+      await proxy.close();
+      await upstream.close();
+    }
+  });
+});
+
+describe("proxy request boundaries", () => {
+  const config = { port: 0, policy: "strict-agent", upstreamRpcUrl: "http://127.0.0.1:1" };
+  const post = (url: string, payload: unknown) =>
+    fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  it("limits body size, checks Host and Origin and closes unfinished HTTP connections", async () => {
+    await expect(startProxyServer({ ...config, maxBodyBytes: NaN })).rejects.toThrow("body size");
+    const proxy = await startProxyServer(config);
+    const socket = connect(proxy.port, proxy.host);
+    try {
+      await once(socket, "connect");
+      socket.write("POST / HTTP/1.1\r\n");
+      const origin = await fetch(proxy.url, {
+        method: "POST",
+        headers: { Origin: "https://external.invalid" },
+      });
+      expect(origin.status).toBe(403);
+      expect(origin.headers.get("connection")).toBe("close");
+      const status = await new Promise((resolve) => {
+        http
+          .request(proxy.url, { method: "POST", headers: { Host: "external.invalid" } }, (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          })
+          .end();
+      });
+      expect(status).toBe(403);
+    } finally {
+      await proxy.close();
+      socket.destroy();
+    }
+  });
+  it("returns gateway errors for redirects, empty 304 and truncated bodies", async () => {
+    for (const status of [307, 304, 200]) {
+      const upstream = await startMockUpstream((_req, res) => {
+        if (status === 200) {
+          res.writeHead(200, { "content-length": "90" });
+          res.end("{");
+          res.socket?.destroy();
+        } else {
+          res.writeHead(status, { location: "/redirect" });
+          res.end();
+        }
+        return true;
+      });
+      const proxy = await startProxyServer({
+        ...config,
+        upstreamRpcUrl: upstream.url,
+        upstreamTimeoutMs: 1500,
+      });
+      try {
+        const response = await post(proxy.url, { id: 1, method: "eth_blockNumber" });
+        expect(response.status).toBe(502);
+        expect(await response.json()).toMatchObject({ error: { code: -32603 } });
+      } finally {
+        await proxy.close();
+        await upstream.close();
+      }
+    }
+  });
+  it("blocks warnings, redacts evidence, and counts alternate sends in mixed batches", async () => {
+    const upstream = await startMockUpstream();
+    const proxy = await startProxyServer({
+      ...config,
+      upstreamRpcUrl: upstream.url,
+      blockOnWarn: true,
+      simulator: {
+        name: "custom",
+        async simulate() {
+          return {
+            ok: true,
+            backend: "custom",
+            capabilities: { callTrace: true, stateDiffs: true },
+            logs: [],
+            stateDiffs: [],
+            callTrace: {
+              type: "CALL",
+              from: ALICE,
+              to: USDC,
+              calls: [{ type: "DELEGATECALL", from: USDC, to: ATTACKER }],
+            },
+          };
+        },
+      },
+    });
+    const read = { id: 1, method: "eth_blockNumber" };
+    const send = { id: 2, method: "eth_sendTransaction", params: [{ from: ALICE, to: USDC }] };
+    try {
+      const result = (await (await post(proxy.url, [read, send])).json()) as {
+        error?: { data: unknown };
+      }[];
+      expect(result[1]?.error?.data).toMatchObject({ decision: "WARN" });
+      expect(result[1]?.error?.data).not.toHaveProperty("tx");
+      expect(result[1]?.error?.data).not.toHaveProperty("simulation");
+      const mixed = await (
+        await post(proxy.url, [read, send, { id: 3, method: "hardhat_sendUnsignedTransaction" }])
+      ).json();
+      expect(mixed).toMatchObject([
+        { result: "0x1234" },
+        { error: { message: expect.stringContaining("multiple write") } },
+        { error: { code: -32003 } },
+      ]);
+      expect(upstream.receivedMethods).toEqual(["eth_blockNumber", "eth_blockNumber"]);
     } finally {
       await proxy.close();
       await upstream.close();

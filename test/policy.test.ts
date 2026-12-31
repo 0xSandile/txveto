@@ -214,7 +214,8 @@ rules:
     const tx: TxInput = { from: ALICE, to: BOB };
     const partialSim = okSim({
       backend: "eth_simulateV1",
-      capabilities: { callTrace: false, stateDiffs: false },
+      callTrace: undefined,
+      capabilities: { callTrace: false, stateDiffs: false, nativeTransfers: true },
     });
 
     const blocked = evaluatePolicy(
@@ -265,7 +266,8 @@ rules:
     const tx: TxInput = { from: ALICE, to: null, value: parseEther("5"), data: "0x6000" };
     const sim = okSim({
       backend: "eth_simulateV1",
-      capabilities: { callTrace: false, stateDiffs: false },
+      callTrace: undefined,
+      capabilities: { callTrace: false, stateDiffs: false, nativeTransfers: true },
       logs: [
         {
           address: ETH_SIMULATE_NATIVE_ADDRESS,

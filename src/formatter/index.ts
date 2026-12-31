@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import pc from "picocolors";
 import { formatEther } from "viem";
 import type { VetoReport } from "../types.js";
@@ -22,11 +23,22 @@ export function serializeReportJson(report: VetoReport): string {
   return JSON.stringify(report, bigIntReplacer, 2);
 }
 
+function terminal(value: string) {
+  return stripVTControlCharacters(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
+}
+
 export function formatReport(
   report: VetoReport,
-  options: { color?: boolean; title?: string; fullAddresses?: boolean | undefined } = {},
+  options: {
+    color?: boolean | undefined;
+    title?: string | undefined;
+    fullAddresses?: boolean | undefined;
+  } = {},
 ): string {
-  const shortAddr = (addr: string) => (options.fullAddresses ? addr : abbreviate(addr));
+  const shortAddr = (addr: string) =>
+    typeof addr === "string"
+      ? terminal(options.fullAddresses ? addr : abbreviate(addr))
+      : "<invalid>";
   const useColor = options.color ?? process.stdout.isTTY ?? false;
   const paint = useColor ? pc.createColors(true) : null;
 
@@ -46,17 +58,19 @@ export function formatReport(
   const yellow = (s: string) => (paint ? paint.yellow(s) : s);
 
   const lines: string[] = [];
-  const header = options.title ? `${badge} ${bold(options.title)}` : `${badge} txveto verdict`;
+  const header = options.title
+    ? `${badge} ${bold(terminal(options.title))}`
+    : `${badge} txveto verdict`;
   lines.push(header);
   lines.push(
     `  ${dim("from:")} ${shortAddr(report.tx.from)}  ${dim("to:")} ${report.calls ? "<wallet group>" : report.tx.to ? shortAddr(report.tx.to) : "<create>"}  ${dim("backend:")} ${report.simulation.backend}`,
   );
 
   lines.push(
-    `  Policy ${report.policyName} · Chain ${report.simulation.chainId ?? "unknown"} · Block ${report.simulation.blockNumber ?? "unknown"} · Coverage ${report.coverage}`,
+    `  Policy ${terminal(report.policyName)} · Chain ${report.simulation.chainId ?? "unknown"} · Block ${report.simulation.blockNumber ?? "unknown"} · Coverage ${report.coverage}`,
   );
   if (report.simulation.fallbackReason)
-    lines.push(`  Fallback — ${report.simulation.fallbackReason}`);
+    lines.push(`  Fallback — ${terminal(report.simulation.fallbackReason)}`);
   if (report.maxExecutionFeeWei !== undefined)
     lines.push(`  Maximum execution fee ${formatEther(report.maxExecutionFeeWei)} ETH`);
   if (report.calls) lines.push(`  Wallet group · ${report.calls.length} calls`);
@@ -64,7 +78,7 @@ export function formatReport(
   const effectLines: string[] = [];
 
   if (effects.reverted) {
-    effectLines.push(`REVERTED: ${effects.revertReason ?? "execution reverted"}`);
+    effectLines.push(`REVERTED: ${terminal(effects.revertReason ?? "execution reverted")}`);
   }
 
   for (const t of effects.nativeTransfers) {
@@ -137,7 +151,7 @@ export function formatReport(
     lines.push(`  ${dim("findings:")}`);
     for (const f of report.findings) {
       const tag = f.severity === "BLOCK" ? red("BLOCK") : yellow("WARN");
-      lines.push(`    [${tag}] ${bold(f.rule)}: ${f.message}`);
+      lines.push(`    [${tag}] ${bold(terminal(f.rule))}: ${terminal(f.message)}`);
     }
   } else {
     lines.push(`  ${dim("findings:")} none`);
@@ -145,7 +159,7 @@ export function formatReport(
 
   const incomplete = report.checks.filter((c) => c.missing?.length);
   lines.push(
-    `  Checks · ${report.checks.filter((c) => c.status === "passed").length} passed · ${report.checks.filter((c) => c.status === "WARN").length} warnings · ${report.checks.filter((c) => c.status === "BLOCK").length} blocked · ${incomplete.length} incomplete`,
+    `  Checks · ${report.checks.filter((c) => c.status === "passed").length} passed · ${report.checks.filter((c) => c.status === "WARN").length} warnings · ${report.checks.filter((c) => c.status === "BLOCK").length} blocked · ${report.checks.filter((c) => c.status === "incomplete").length} incomplete`,
   );
   for (const c of incomplete) lines.push(`    ${c.rule} needs ${c.missing?.join(", ")}`);
   return lines.join("\n");

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   createSimulator,
   EIP1967_IMPLEMENTATION_SLOT,
@@ -71,6 +75,19 @@ test("local Anvil backend parity", { timeout: 60000 }, async (t) => {
     });
     try {
       assert.equal(Number(await rpc("eth_chainId", [], proxy.url)), chainId);
+      const blocked = await fetch(proxy.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: ++id,
+          method: "eth_sendTransaction",
+          params: [{ from, to, value: "0xde0b6b3a7640000" }],
+        }),
+      });
+      const { error } = await blocked.json();
+      assert.equal(error.code, -32003);
+      assert.ok(error.data.checks.some((c) => c.rule === "max-eth-out" && c.status === "BLOCK"));
     } finally {
       await proxy.close();
     }
@@ -97,7 +114,7 @@ test("local Anvil backend parity", { timeout: 60000 }, async (t) => {
   });
   await t.test("reverted value is never reported as transferred", async () => {
     await setCode("0x60006000fd");
-    for (const backend of ["debug_traceCall", "eth_simulateV1"]) {
+    for (const backend of ["debug_traceCall", "eth_simulateV1", "anvil"]) {
       const result = await check(backend, { ...tx, to: contract, gas: 80000n });
       assert.ok(result.effects.reverted, result.simulation.error);
       assert.deepEqual(result.effects.nativeTransfers, []);
@@ -124,4 +141,80 @@ test("local Anvil backend parity", { timeout: 60000 }, async (t) => {
       assert.equal(result.effects.erc20Transfers[0]?.amount, 42n, result.simulation.error);
     }
   });
+});
+
+test("fork cancellation, concurrency and CLI shutdown during startup", {
+  timeout: 30000,
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "txveto-fork-"));
+  const binary = join(dir, "anvil");
+  const mark = join(dir, "started");
+  const rpcUrl = "http://127.0.0.1:1/private-marker";
+  const tx = { from: `0x${"11".repeat(20)}`, to: `0x${"22".repeat(20)}` };
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(
+    binary,
+    `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(mark)}, JSON.stringify(process.argv));
+process.stdout.write("Listening on 127.0.0.1:1");
+setInterval(()=>{},1000);
+`,
+    { mode: 0o700 },
+  );
+  async function waitForStartup() {
+    for (let i = 0; i < 200; i++) {
+      const args = await readFile(mark, "utf8").catch(() => "");
+      if (args) {
+        assert.ok(!args.includes("private-marker"));
+        assert.ok(args.includes("--fork-url"));
+        await rm(mark);
+        return;
+      }
+      await delay(25);
+    }
+    assert.fail("Anvil stub never started");
+  }
+  const simulator = createSimulator({
+    rpcUrl,
+    backend: "anvil",
+    anvilOptions: { anvilBinary: binary, maxConcurrentForks: 1 },
+  });
+  const controller = new AbortController();
+  const pending = simulator.simulate(tx, controller.signal);
+  try {
+    await waitForStartup();
+    const second = await simulator.simulate(tx);
+    assert.match(second.error, /concurrency limit/);
+  } finally {
+    controller.abort();
+  }
+  assert.equal((await pending).failure, "cancelled");
+  assert.equal((await simulator.simulate(tx, controller.signal)).failure, "cancelled");
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    const child = spawn(
+      process.execPath,
+      ["dist/cli/index.js", "proxy", "--backend", "anvil", "--port", "0", "--rpc", rpcUrl],
+      {
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+        stdio: ["ignore", "pipe", "inherit"],
+      },
+    );
+    const exited = once(child, "exit");
+    try {
+      const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(5000) });
+      const url = line.toString().match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+      assert.ok(url);
+      const response = fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: 1, method: "eth_sendTransaction", params: [tx] }),
+      }).catch(() => undefined);
+      await waitForStartup();
+      child.kill(signal);
+      assert.deepEqual(await exited, [0, null]);
+      await response;
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+  }
 });

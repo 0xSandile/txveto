@@ -1,4 +1,5 @@
 import { defineConfig } from "tsup";
+import pkg from "./package.json" with { type: "json" };
 
 export default defineConfig([
   {
@@ -24,6 +25,7 @@ export default defineConfig([
     clean: false,
     target: "node22",
     splitting: false,
+    define: { __TXVETO_VERSION__: JSON.stringify(pkg.version) },
     banner: {
       js: "#!/usr/bin/env node",
     },

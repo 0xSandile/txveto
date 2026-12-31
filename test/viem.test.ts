@@ -230,7 +230,7 @@ describe("viem middleware", () => {
     ).rejects.toBeInstanceOf(TxVetoBlockedError);
     expect(forwarded).toBe(false);
 
-    // wallet_sendCalls blocked when any call in the batch violates policy
+    // Multiple calls require shared-state evidence.
     await expect(
       client.request({
         method: "wallet_sendCalls" as never,
@@ -245,10 +245,12 @@ describe("viem middleware", () => {
           },
         ] as never,
       }),
-    ).rejects.toBeInstanceOf(TxVetoBlockedError);
+    ).rejects.toMatchObject({
+      report: { findings: [{ rule: "insufficient-simulation-coverage" }] },
+    });
     expect(forwarded).toBe(false);
 
-    // wallet_sendCalls forwarded when all calls are safe
+    // A safe single call can use the ordinary simulator.
     const okRes = await client.request({
       method: "wallet_sendCalls" as never,
       params: [

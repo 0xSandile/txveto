@@ -1,7 +1,8 @@
+import { ZERO_ADDRESS } from "./constants.js";
 import { extractEffects } from "./extractor/index.js";
 import { evaluatePolicy } from "./policy/evaluator.js";
 import type { PolicyConfig } from "./policy/schema.js";
-import { validEvidence } from "./simulator/evidence.js";
+import { backendName, isBuiltin, parseEvidence } from "./simulator/evidence.js";
 import { validateContext } from "./transaction.js";
 import type { SimulationResult, Simulator, TxInput, VetoReport } from "./types.js";
 
@@ -23,7 +24,14 @@ function failure(
   reason: SimulationResult["failure"],
   error: string,
 ): SimulationResult {
-  return { ok: false, backend: simulator.name, failure: reason, error, logs: [], stateDiffs: [] };
+  return {
+    ok: false,
+    backend: backendName(simulator),
+    failure: reason,
+    error,
+    logs: [],
+    stateDiffs: [],
+  };
 }
 
 export async function inspectTransaction(
@@ -32,29 +40,47 @@ export async function inspectTransaction(
   simulator: Simulator,
   signal?: AbortSignal,
 ): Promise<VetoReport> {
+  if (!tx || typeof tx !== "object") throw new TypeError("A transaction is required");
+  if (!simulator || typeof simulator.simulate !== "function")
+    throw new TypeError("A simulator is required");
   let simulation: SimulationResult;
   const error = validateContext(tx);
   if (error) simulation = failure(simulator, "invalid-transaction", error);
   else {
     try {
       signal?.throwIfAborted();
-      simulation = await simulator.simulate(tx, signal);
+      const raw = await simulator.simulate(structuredClone(tx), signal);
+      if (isBuiltin(simulator)) simulation = raw;
+      else if (
+        raw?.ok === false &&
+        raw.backend === simulator.name &&
+        (raw.failure === "rpc" ||
+          raw.failure === "unsupported-method" ||
+          raw.failure === "cancelled" ||
+          raw.failure === "chain-mismatch" ||
+          raw.failure === "invalid-transaction")
+      ) {
+        simulation = failure(simulator, raw.failure, "Custom simulation failed");
+      } else
+        simulation =
+          parseEvidence(tx, raw, simulator) ??
+          failure(simulator, "invalid-response", "Invalid custom simulation evidence");
       if (simulation.ok && tx.chainId !== undefined && simulation.chainId !== tx.chainId) {
         simulation = failure(
           simulator,
           "chain-mismatch",
           "Simulator did not confirm the requested chain",
         );
-      } else if (simulation.ok && simulator.name === "custom" && !validEvidence(tx, simulation)) {
-        simulation = failure(simulator, "invalid-response", "Invalid custom simulation evidence");
-      } else if (!simulation.ok && simulator.name === "custom") {
-        simulation = failure(simulator, simulation.failure ?? "rpc", "Custom simulation failed");
       }
     } catch {
-      simulation = failure(simulator, "rpc", "Simulator request failed");
+      simulation = failure(
+        simulator,
+        "invalid-response",
+        "Simulator did not return valid evidence",
+      );
     }
   }
   if (signal?.aborted) simulation = failure(simulator, "cancelled", "Simulation cancelled");
-  const effects = extractEffects(tx, simulation);
+  const effects = extractEffects(error ? { from: ZERO_ADDRESS } : tx, simulation);
   return evaluatePolicy(tx, simulation, effects, policy);
 }

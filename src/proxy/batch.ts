@@ -1,6 +1,6 @@
 import { reportReasons, shouldBlock } from "../inspection.js";
 import type { PolicyConfig } from "../policy/schema.js";
-import { inspectResolvedWrite, isInspectedWriteMethod } from "../rpc/guard.js";
+import { inspectResolvedWrite, isWriteMethod } from "../rpc/guard.js";
 import type { Simulator, VetoReport } from "../types.js";
 import type { ProxyServerOptions } from "./index.js";
 export type JsonRpcRequest = {
@@ -24,18 +24,6 @@ export class UpstreamRpcError extends Error {
     this.name = "UpstreamRpcError";
     this.statusCode = statusCode;
   }
-}
-
-const DENIED_WRITE_METHOD_RE =
-  /^(?:eth|wallet|personal|mev|flashbots|debug)_send(?:private|raw)*(?:transaction|bundle|calls|useroperation)/i;
-
-function isDeniedWriteMethod(method: string): boolean {
-  if (isInspectedWriteMethod(method)) return false;
-  return DENIED_WRITE_METHOD_RE.test(method);
-}
-
-function isWriteMethod(method: string): boolean {
-  return isInspectedWriteMethod(method) || isDeniedWriteMethod(method);
 }
 
 function isNotification(rpcReq: JsonRpcRequest): boolean {
@@ -77,23 +65,25 @@ async function forwardUpstream(
   signal: AbortSignal,
 ): Promise<HandledResponse> {
   let response: Response;
+  let text: string;
   try {
     response = await fetch(upstreamRpcUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
       signal,
+      redirect: "error",
     });
+    text = await response.text();
   } catch {
     throw new UpstreamRpcError("Request failed", 502);
   }
 
-  const text = await response.text();
   if (response.status === 204 || text.trim().length === 0) {
     if (!response.ok) {
       throw new UpstreamRpcError(
         `Upstream RPC returned empty error response (HTTP ${response.status})`,
-        response.status,
+        response.status >= 400 ? response.status : 502,
       );
     }
     return { status: response.status, body: undefined, isEmpty: true };
@@ -191,19 +181,6 @@ export async function handleSingleOrBatch(
           buildPolicyRejectError(
             rpcReq.id,
             "Transaction vetoed by txveto: batches containing multiple write transactions are rejected fail-closed",
-          ),
-        );
-      }
-      continue;
-    }
-
-    if (isDeniedWriteMethod(rpcReq.method)) {
-      if (!notification) {
-        blockedByIndex.set(
-          i,
-          buildPolicyRejectError(
-            rpcReq.id,
-            `Transaction vetoed by txveto: unsupported write method "${rpcReq.method}" is blocked by proxy`,
           ),
         );
       }

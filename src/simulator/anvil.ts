@@ -1,6 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { validateLiveContext } from "../transaction.js";
 import type { SimulationCapabilities, SimulationResult, Simulator, TxInput } from "../types.js";
 import { createDebugTraceSimulator } from "./debug-trace.js";
+import { builtin } from "./evidence.js";
 
 class AnvilError extends Error {}
 
@@ -10,12 +12,12 @@ export type AnvilSimulatorOptions = {
   anvilBinary?: string | undefined;
 };
 
-const ANVIL_CAPABILITIES: SimulationCapabilities = {
+const ANVIL_CAPABILITIES: SimulationCapabilities = Object.freeze({
   callTrace: true,
   stateDiffs: true,
-};
+});
 
-const LISTENING_REGEX = /Listening on (?:https?:\/\/)?([^\s:]+):(\d+)/i;
+const LISTENING_REGEX = /Listening on (?:https?:\/\/)?([^\s:]+):(\d+)\r?\n/i;
 
 const activeAnvilChildren = new Set<ChildProcess>();
 let exitCleanupRegistered = false;
@@ -50,9 +52,10 @@ function unregisterSignalCleanup(): void {
 }
 
 function handleParentSignal(signal: "SIGINT" | "SIGTERM"): void {
+  const hasHandler = process.listenerCount(signal) > 1;
   killAllActiveChildren();
   unregisterSignalCleanup();
-  if (process.listenerCount(signal) === 0) {
+  if (!hasHandler) {
     process.kill(process.pid, signal);
   }
 }
@@ -64,8 +67,8 @@ function registerSignalCleanup(): void {
   }
   if (!signalCleanupRegistered) {
     signalCleanupRegistered = true;
-    process.on("SIGINT", onSigInt);
-    process.on("SIGTERM", onSigTerm);
+    process.prependListener("SIGINT", onSigInt);
+    process.prependListener("SIGTERM", onSigTerm);
   }
 }
 
@@ -141,21 +144,28 @@ function waitForListeningUrl(child: ChildProcess, timeoutMs: number): Promise<st
   });
 }
 
-async function waitForAnvil(url: string, timeoutMs: number, child: ChildProcess): Promise<void> {
+async function waitForAnvil(
+  url: string,
+  timeoutMs: number,
+  child: ChildProcess,
+  signal?: AbortSignal,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     if (child.exitCode !== null || child.signalCode !== null) {
       throw formatExitError(child.exitCode, child.signalCode);
     }
 
     const remaining = Math.max(1, deadline - Date.now());
     try {
+      const timeout = AbortSignal.timeout(Math.min(2_000, remaining));
       const res = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
-        signal: AbortSignal.timeout(Math.min(2_000, remaining)),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (res.ok) {
         const body = (await res.json()) as { result?: unknown } | undefined;
@@ -242,13 +252,33 @@ export function createAnvilForkSimulator(
     throw new RangeError("Invalid Anvil startup timeout");
   const anvilBinary = options.anvilBinary ?? "anvil";
 
-  return {
+  return builtin({
     name: "anvil",
     async simulate(tx: TxInput, signal?: AbortSignal): Promise<SimulationResult> {
+      if (signal?.aborted)
+        return {
+          ok: false,
+          backend: "anvil",
+          failure: "cancelled",
+          error: "Simulation cancelled",
+          logs: [],
+          stateDiffs: [],
+        };
+      const error = validateLiveContext(tx);
+      if (error)
+        return {
+          ok: false,
+          backend: "anvil",
+          failure: "invalid-transaction",
+          error,
+          logs: [],
+          stateDiffs: [],
+        };
       if (inFlight >= limit)
         return {
           ok: false,
           backend: "anvil",
+          failure: "rpc",
           error: "Anvil fork concurrency limit reached",
           logs: [],
           stateDiffs: [],
@@ -263,8 +293,15 @@ export function createAnvilForkSimulator(
         const spawnError = await new Promise<Error | undefined>((resolve) => {
           const proc = spawn(
             anvilBinary,
-            ["--fork-url", rpcUrl, "--host", "127.0.0.1", "--port", "0", "--color", "never"],
+            ["--fork-url", "txveto", "--host", "127.0.0.1", "--port", "0", "--color", "never"],
             {
+              // Resolve the URL in Foundry without exposing credentials in argv.
+              env: {
+                ...process.env,
+                // biome-ignore lint/suspicious/noTemplateCurlyInString: Foundry expands the placeholder in the child process.
+                FOUNDRY_RPC_ENDPOINTS: '{txveto="${TXVETO_FORK_RPC}"}',
+                TXVETO_FORK_RPC: rpcUrl,
+              },
               stdio: ["ignore", "pipe", "ignore"],
             },
           );
@@ -286,6 +323,7 @@ export function createAnvilForkSimulator(
           });
         });
 
+        signal?.throwIfAborted();
         if (spawnError || !child) {
           const code = (spawnError as NodeJS.ErrnoException | undefined)?.code;
           const message =
@@ -296,6 +334,7 @@ export function createAnvilForkSimulator(
             ok: false,
             backend: "anvil",
             capabilities: ANVIL_CAPABILITIES,
+            failure: "rpc",
             error: message,
             logs: [],
             stateDiffs: [],
@@ -303,8 +342,9 @@ export function createAnvilForkSimulator(
         }
 
         const anvilUrl = await waitForListeningUrl(child, startupTimeoutMs);
-        const remainingMs = Math.max(250, startupTimeoutMs - (Date.now() - startedAt));
-        await waitForAnvil(anvilUrl, remainingMs, child);
+        const remainingMs = Math.max(1, startupTimeoutMs - (Date.now() - startedAt));
+        await waitForAnvil(anvilUrl, remainingMs, child, signal);
+        signal?.throwIfAborted();
 
         const sim = createDebugTraceSimulator(anvilUrl, "anvil");
         return await sim.simulate(tx, signal);
@@ -313,7 +353,12 @@ export function createAnvilForkSimulator(
           ok: false,
           backend: "anvil",
           capabilities: ANVIL_CAPABILITIES,
-          error: err instanceof AnvilError ? err.message : "Anvil fork unavailable",
+          failure: signal?.aborted ? "cancelled" : "rpc",
+          error: signal?.aborted
+            ? "Simulation cancelled"
+            : err instanceof AnvilError
+              ? err.message
+              : "Anvil fork unavailable",
           logs: [],
           stateDiffs: [],
         };
@@ -323,5 +368,5 @@ export function createAnvilForkSimulator(
         inFlight--;
       }
     },
-  };
+  });
 }

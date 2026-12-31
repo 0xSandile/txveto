@@ -58,8 +58,30 @@ export function checkTargets(
         target: txToLower,
       });
     }
+    for (const change of effects.proxySlotChanges) {
+      const target = `0x${change.after.slice(2).padStart(40, "0").slice(-40).toLowerCase()}`;
+      if (target !== ZERO_ADDRESS && deniedSet.has(target)) {
+        reportedTouched.add(target);
+        push(
+          "denied-target",
+          "BLOCK",
+          `Proxy ${change.slotName} target ${target} is in deniedTargets`,
+          { target, contract: change.contract },
+        );
+      }
+    }
     for (const approval of effects.approvals) {
-      if (!isApprovalRevocation(approval) && deniedSet.has(lc(approval.spender))) {
+      if (isApprovalRevocation(approval)) continue;
+      const token = lc(approval.token);
+      if (deniedSet.has(token) && !reportedTouched.has(token)) {
+        reportedTouched.add(token);
+        push("denied-target", "BLOCK", `Approval token ${token} is in deniedTargets`, {
+          token,
+          spender: approval.spender,
+        });
+      }
+      if (deniedSet.has(lc(approval.spender))) {
+        reportedTouched.add(lc(approval.spender));
         push("denied-target", "BLOCK", `Approval spender ${approval.spender} is in deniedTargets`, {
           spender: lc(approval.spender),
           token: approval.token,

@@ -113,17 +113,16 @@ export function extractEffects(tx: TxInput, sim: SimulationResult): TransactionE
 
   const committed = sim.ok && sim.revertReason === undefined && !sim.callTrace?.error;
   const txFromLower = normalizeAddress(tx.from);
-  const {
-    nativeTransfers,
-    erc20Transfers,
-    erc721Transfers,
-    erc1155Transfers,
-    approvals,
-    sawEthSimulateSenderTransfer,
-  } = decodeLogs(committed ? sim.logs : [], sim.backend, txFromLower, touched);
+  const { nativeTransfers, erc20Transfers, erc721Transfers, erc1155Transfers, approvals } =
+    decodeLogs(
+      committed ? sim.logs : [],
+      sim.backend === "eth_simulateV1" || sim.capabilities?.nativeTransfers === true,
+      touched,
+    );
 
   // Extract call trace effects (or fallback to top-level tx value)
   if (committed && sim.callTrace) {
+    nativeTransfers.length = 0;
     walkCallTrace(sim.callTrace, false, {
       nativeTransfers,
       delegateCalls,
@@ -132,7 +131,10 @@ export function extractEffects(tx: TxInput, sim: SimulationResult): TransactionE
     });
   } else if (
     committed &&
-    !sawEthSimulateSenderTransfer &&
+    !nativeTransfers.some(
+      (t) =>
+        t.from === txFromLower && (!tx.to || t.to === tx.to.toLowerCase()) && t.value === tx.value,
+    ) &&
     tx.value !== undefined &&
     tx.value > 0n
   ) {
@@ -208,8 +210,8 @@ export function extractEffects(tx: TxInput, sim: SimulationResult): TransactionE
   }
 
   return {
-    reverted: sim.revertReason !== undefined || Boolean(sim.callTrace?.error),
-    ...(sim.revertReason !== undefined ? { revertReason: sim.revertReason } : {}),
+    reverted: sim.ok && !committed,
+    ...(sim.ok && !committed ? { revertReason: sim.revertReason ?? sim.callTrace?.error } : {}),
     nativeTransfers,
     erc20Transfers,
     erc721Transfers,

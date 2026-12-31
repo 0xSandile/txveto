@@ -48,8 +48,7 @@ function byteLength(hex: Hex): number {
 
 export function decodeLogs(
   logs: SimulationResult["logs"],
-  backend: SimulationResult["backend"],
-  txFromLower: Address,
+  syntheticNative: boolean,
   touched: Set<Address>,
 ) {
   const nativeTransfers: NativeTransferEffect[] = [];
@@ -59,14 +58,12 @@ export function decodeLogs(
   const approvals: ApprovalEffect[] = [];
   // Decode logs
 
-  let sawEthSimulateSenderTransfer = false;
-
   for (const log of logs) {
     const token = log.address.toLowerCase() as Address;
     const topic0 = log.topics[0]?.toLowerCase();
 
     // eth_simulateV1 (traceTransfers: true) synthesizes native ETH Transfer logs at 0xeeee...eeee
-    if (backend === "eth_simulateV1" && token === ETH_SIMULATE_NATIVE_ADDRESS) {
+    if (syntheticNative && token === ETH_SIMULATE_NATIVE_ADDRESS) {
       if (topic0 === TRANSFER_TOPIC && log.topics.length === 3 && byteLength(log.data) >= 32) {
         const from = topicToAddress(log.topics[1]);
         const to = topicToAddress(log.topics[2]);
@@ -75,9 +72,6 @@ export function decodeLogs(
             const [amount] = decodeAbiParameters([{ type: "uint256" }], log.data);
             if (amount > 0n) {
               nativeTransfers.push({ from, to, value: amount });
-              if (from === txFromLower) {
-                sawEthSimulateSenderTransfer = true;
-              }
             }
           } catch {
             // Ignore malformed synthetic transfer log
@@ -162,15 +156,13 @@ export function decodeLogs(
         continue;
       }
       try {
-        const [rawAmount, rawExpiration] =
-          topic0 === PERMIT2_PERMIT_TOPIC
-            ? decodeAbiParameters(
-                [{ type: "uint160" }, { type: "uint48" }, { type: "uint48" }],
-                log.data,
-              )
-            : decodeAbiParameters([{ type: "uint160" }, { type: "uint48" }], log.data);
-        const amount = BigInt(rawAmount);
-        const expiration = BigInt(rawExpiration);
+        // Decode full words before narrowing. Dirty padding must not hide an approval.
+        const [rawAmount, rawExpiration] = decodeAbiParameters(
+          [{ type: "uint256" }, { type: "uint256" }],
+          log.data,
+        );
+        const amount = BigInt.asUintN(160, rawAmount);
+        const expiration = BigInt.asUintN(48, rawExpiration);
         approvals.push({
           standard: "PERMIT2",
           token: permitToken,
@@ -260,6 +252,5 @@ export function decodeLogs(
     erc721Transfers,
     erc1155Transfers,
     approvals,
-    sawEthSimulateSenderTransfer,
   };
 }

@@ -20,7 +20,7 @@ npx txveto demo
 pnpm add txveto viem
 ```
 
-Requires Node.js `>=22.12.0` and `viem` `>=2.24.0 <3.0.0` (peer dependency).
+Requires Node.js `>=22.12.0` and `viem` `>=2.49.0 <3.0.0` (peer dependency).
 
 ## Usage
 
@@ -51,7 +51,7 @@ txveto check \
 
 Use a node for the intended chain and replace example addresses with your own. The [transaction file](examples/transfer.json) demonstrates a 0.01 ETH transfer on chain 1. File quantities accept decimal strings, hex quantities and safe unsigned JSON integers. Use strings for large values. The flag equivalents include `--chain-id`, `--nonce`, `--gas`, `--gas-price`, `--max-fee-per-gas` and `--max-priority-fee-per-gas`. Use `--full-addresses` for manual review.
 
-Legacy, EIP-2930, EIP-1559 and EIP-7702 transaction contexts are supported. Use a file for access lists or authorization tuples. Blob transactions are rejected. Never combine legacy gas price with dynamic fee fields. A supplied chain ID must match the simulation chain.
+Legacy, EIP-2930, EIP-1559 and EIP-7702 transaction contexts are supported. Use a file for access lists or authorization tuples. Blob transactions are rejected. Never combine legacy gas price with dynamic fee fields. A supplied chain ID must match the simulation chain. Explicit gas limits must be at least 21,000 and cover simulated usage. Signed zero fee rates are preserved. Live RPC simulations require signed EIP-7702 tuples. A transaction or wallet group can contain at most 64 authorizations.
 
 ### Backend compatibility
 
@@ -128,17 +128,26 @@ txveto proxy \
   --preset strict-agent
 ```
 
-Point any wallet, script, or agent framework at `http://127.0.0.1:8546` using `Content-Type: application/json`. Read calls pass through untouched; write methods (`eth_sendTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync`, `wallet_sendTransaction`, `wallet_sendCalls`) are simulated and vetoed with JSON-RPC error `-32003` if they violate policy. Private/bundle submission methods are denied by default, and JSON-RPC batches containing more than one write transaction are rejected fail-closed so earlier writes cannot mutate state for later ones.
+Point any wallet, script, or agent framework at `http://127.0.0.1:8546` using `Content-Type: application/json`. Read calls pass through untouched; write methods (`eth_sendTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync`, `wallet_sendTransaction`, `wallet_sendCalls`) are simulated and vetoed with JSON-RPC error `-32003` if they violate policy. Both the proxy and the viem transport reject other namespaced `*_send…` methods, including case variants and private submissions, and JSON-RPC batches containing more than one write transaction are rejected fail-closed so earlier writes cannot mutate state for later ones.
 
-The proxy loads its policy once at startup. Restart it after changing a file. Use `--block-on-warn` for strict enforcement. The programmatic `upstreamTimeoutMs` defaults to 30 seconds across body reading, inspection, callbacks and forwarding. Each Anvil simulator allows two concurrent forks by default. Configure `anvilOptions.maxConcurrentForks` to change the limit.
+The proxy checks the HTTP Host against its configured address and port. A browser Origin must match the proxy URL. Keep it on loopback and restrict access to trusted clients. The proxy loads its policy once at startup. Restart it after changing a file. Use `--block-on-warn` for strict enforcement. The programmatic `upstreamTimeoutMs` defaults to 30 seconds across body reading, inspection, callbacks and forwarding. Each Anvil simulator allows two concurrent forks by default. Configure `anvilOptions.maxConcurrentForks` to change the limit.
 
 ### Wallet groups and custom simulators
 
-A single `wallet_sendCalls` item follows normal inspection. Multiple calls require an adapter implementing `simulateCalls(calls, signal)` that models the wallet’s actual ordered execution with shared state. Built-in adapters reject multi-call groups. A custom adapter must return one result per call in order, using the same observed chain and block throughout. Independent simulations cannot establish this guarantee. The group report includes `calls` and `children` in input order and evaluates ETH, ERC-20 and execution-fee limits across the group. The report callback fires once per group.
+A single `wallet_sendCalls` item follows normal inspection. Supply the sender and chain at the wallet level. Conflicting call fields, null chain IDs, calldata suffixes and nonempty wallet capabilities are rejected. Multiple calls require an adapter implementing `simulateCalls(calls, signal)` that models the wallet’s actual ordered execution with shared state. Built-in adapters reject multi-call groups. A custom adapter must return one result per call in order, using the same observed chain and block throughout. Independent simulations cannot establish this guarantee. The group report includes `calls` and `children` in input order and evaluates ETH, ERC-20 and execution-fee limits across the group. The report callback fires once per group.
 
 Custom simulators should honor the optional abort signal, return normalized logs and state diffs, and declare `capabilities: { callTrace, stateDiffs }`. Supply the root frame when claiming trace coverage and the observed chain ID when the input requests a chain. An empty diff array with explicit coverage represents a checked, unchanged state. Missing capability declarations leave dependent checks incomplete.
 
-## Reading reports and upgrading from 0.1
+Only declare `nativeTransfers: true` when the adapter supplies complete native transfer evidence via synthetic Transfer logs at `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. Otherwise `maxEthOut` requires a call trace. A successful `eth_simulateV1` response must include its logs array, even when empty. Reverted calls can omit logs.
+
+## Upgrading to 0.3
+
+- Upgrade viem to at least 2.49.0 for HTTP cancellation. The automatic simulator now has a stable name of `auto`. Read each report’s `simulation.backend` to identify the selected backend.
+- Use matching adapter names and result backends. Custom errors and revert strings are replaced with generic messages. Thrown exceptions and malformed evidence always block. Return a typed operational failure such as `failure: "rpc"` for an outage.
+- An explicit severity override activates its boolean check. Review policies that previously disabled the check while keeping an override. Rules with limits or lists still require their parameters.
+- `deniedTargets` includes tokens granted through Permit2 and new EIP-1967 implementation, beacon and admin addresses. Full coverage requires both traces and state diffs.
+
+## Reading reports
 
 - Policy files remain at `version: 1`. JSON reports use `schemaVersion: 2`. Bigints serialize as decimal strings.
 - Inspect `policyName`, `simulation.chainId`, `simulation.blockNumber`, `coverage` and `checks`. Coverage is `complete`, `partial` or `failed`. Each active check reports `passed`, `incomplete`, `WARN` or `BLOCK`. A check can have a finding and still list missing evidence. Explicit partial coverage or a severity override can permit a partial report.

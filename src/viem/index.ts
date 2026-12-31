@@ -1,7 +1,7 @@
 import type { Transport } from "viem";
 import { TxVetoBlockedError } from "../index.js";
 import { shouldBlock } from "../inspection.js";
-import { inspectRpcWriteMethod, type TxVetoGuardOptions } from "../rpc/guard.js";
+import { inspectRpcWriteMethod, isWriteMethod, type TxVetoGuardOptions } from "../rpc/guard.js";
 
 export {
   INSPECTED_WRITE_METHODS,
@@ -22,11 +22,14 @@ export function createTxVetoTransport(upstream: Transport, options: TxVetoGuardO
       config: inner.config,
       value: inner.value,
       async request(args, opts) {
-        const req = args as { method: string; params?: unknown };
+        if (!isWriteMethod(args.method)) return inner.request(args, opts);
+        // Policy callbacks may run asynchronously. Forward the same snapshot we inspected.
+        const snapshot = structuredClone(args);
+        const req = snapshot as { method: string; params?: unknown };
         const report = await inspectRpcWriteMethod(req.method, req.params, options);
         if (report && shouldBlock(report, options.blockOnWarn))
           throw new TxVetoBlockedError(report);
-        return inner.request(args, opts);
+        return inner.request(snapshot, opts);
       },
     };
   };

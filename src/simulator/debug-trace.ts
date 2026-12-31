@@ -13,6 +13,7 @@ import type {
   TxInput,
 } from "../types.js";
 import { createClientFromUrlOrClient } from "./eth-simulate.js";
+import { builtin } from "./evidence.js";
 import {
   address,
   bytes,
@@ -52,10 +53,10 @@ type RawPrestateAccount = z.infer<typeof accountSchema>;
 type RawPrestateDiff = z.infer<typeof diffSchema>;
 type RawCallTrace = z.infer<typeof traceSchema>;
 
-const DEBUG_TRACE_CAPABILITIES: SimulationCapabilities = {
+const DEBUG_TRACE_CAPABILITIES: SimulationCapabilities = Object.freeze({
   callTrace: true,
   stateDiffs: true,
-};
+});
 
 function parseHexBigInt(value: Hex | undefined): bigint | undefined {
   if (!value) return undefined;
@@ -89,6 +90,8 @@ function normalizeCallFrame(
   const children = raw.calls ?? [];
   // Geth position is the number of completed subcalls at the time of LOG.
   const positioned = logs.every((log) => log.position !== undefined);
+  if (!positioned && logs.some((log) => log.position !== undefined))
+    throw new SimulationError("invalid-response", "Mixed trace log positions");
   let cursor = 0;
   const childCalls: CallFrame[] = [];
   for (let i = 0; i <= children.length; i++) {
@@ -187,7 +190,7 @@ export function createDebugTraceSimulator(
 ) {
   const client = createClientFromUrlOrClient(rpcUrlOrClient);
 
-  return {
+  return builtin({
     name: backendName,
     async simulate(tx: TxInput, signal?: AbortSignal): Promise<SimulationResult> {
       let method = "eth_chainId";
@@ -241,5 +244,5 @@ export function createDebugTraceSimulator(
         return rpcFailure(err, backendName, method, signal);
       }
     },
-  };
+  });
 }

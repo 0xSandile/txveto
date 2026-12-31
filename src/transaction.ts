@@ -9,17 +9,52 @@ export const transactionTypes = {
   eip7702: "0x4",
 } as const;
 
+export const MAX_AUTHORIZATIONS = 64;
+
+function bounded(value: unknown, bits: number) {
+  if (typeof value === "number" && Number.isSafeInteger(value)) value = BigInt(value);
+  return typeof value === "bigint" && value >= 0n && value < 1n << BigInt(bits);
+}
+
+function validAuthorization(auth: AuthorizationItem) {
+  if (
+    !auth ||
+    !isAddress(auth.address) ||
+    !bounded(auth.chainId, 256) ||
+    !bounded(auth.nonce, 64) ||
+    (auth.authority !== undefined && !isAddress(auth.authority))
+  )
+    return false;
+  if (auth.r === undefined && auth.s === undefined && auth.yParity === undefined) return true;
+  return (
+    (auth.yParity === 0 || auth.yParity === 1) &&
+    [auth.r, auth.s].every(
+      (word) =>
+        typeof word === "string" && /^0x[0-9a-fA-F]{1,64}$/.test(word) && BigInt(word) !== 0n,
+    )
+  );
+}
+
+function hasBlobs(raw: object) {
+  return ["blobs", "blobVersionedHashes", "maxFeePerBlobGas", "sidecars"].some(
+    (key) => Reflect.get(raw, key) !== undefined,
+  );
+}
+
 export function validateContext(tx: TxInput): string | undefined {
-  if (!isAddress(tx.from) || (tx.to != null && !isAddress(tx.to)))
+  if (!tx || typeof tx !== "object" || !isAddress(tx.from) || (tx.to != null && !isAddress(tx.to)))
     return "Invalid transaction address";
   if (tx.data !== undefined && !isEvenHex(tx.data)) return "Invalid transaction data";
-  if (tx.authorizationList?.length && !tx.to) return "EIP-7702 requires a recipient";
   if (
-    "blobs" in tx ||
-    "blobVersionedHashes" in tx ||
-    "maxFeePerBlobGas" in tx ||
-    (tx.type && !Object.hasOwn(transactionTypes, tx.type))
+    tx.authorizationList !== undefined &&
+    (!Array.isArray(tx.authorizationList) ||
+      !tx.authorizationList.length ||
+      tx.authorizationList.length > MAX_AUTHORIZATIONS ||
+      !Array.from(tx.authorizationList).every(validAuthorization))
   )
+    return "Invalid or oversized EIP-7702 authorization list";
+  if (tx.authorizationList?.length && !tx.to) return "EIP-7702 requires a recipient";
+  if (hasBlobs(tx) || (tx.type !== undefined && !Object.hasOwn(transactionTypes, tx.type)))
     return "Unsupported transaction type or blob context";
   if (tx.chainId !== undefined && (!Number.isSafeInteger(tx.chainId) || tx.chainId < 0))
     return "Invalid chain ID";
@@ -32,9 +67,13 @@ export function validateContext(tx: TxInput): string | undefined {
     "nonce",
   ] as const) {
     const value = tx[key];
-    if (value !== undefined && (typeof value !== "bigint" || value < 0n))
+    if (
+      value !== undefined &&
+      (typeof value !== "bigint" || !bounded(value, key === "nonce" || key === "gas" ? 64 : 256))
+    )
       return "Invalid transaction quantity";
   }
+  if (tx.gas !== undefined && tx.gas < 21000n) return "Gas limit must be at least 21000";
   const dynamic = tx.maxFeePerGas !== undefined || tx.maxPriorityFeePerGas !== undefined;
   if (tx.gasPrice !== undefined && dynamic) return "Cannot mix legacy and dynamic fees";
   if (
@@ -70,6 +109,13 @@ export function validateContext(tx: TxInput): string | undefined {
       ))
   )
     return "Invalid access list";
+}
+
+export function validateLiveContext(tx: TxInput) {
+  const error = validateContext(tx);
+  if (error) return error;
+  if (tx.authorizationList?.some((auth) => auth.yParity === undefined || !auth.r || !auth.s))
+    return "Signed authorizations required for live simulation";
 }
 
 export function isEvenHex(value: unknown): value is Hex {
@@ -108,8 +154,14 @@ function authorization(item: Record<string, unknown>, mode: "rpc" | "file"): Aut
     throw new Error("Invalid authorization address");
   const amount = (value: unknown) =>
     quantity(value, "authorization", typeof value === "string" ? mode : "file");
-  let parity = amount(item.yParity ?? item.v);
-  if (item.yParity === undefined && (parity === 27n || parity === 28n)) parity -= 27n;
+  let v = amount(item.v);
+  if (v === 27n || v === 28n) v -= 27n;
+  const parity = item.yParity === undefined ? v : amount(item.yParity);
+  if (v !== undefined && v !== parity)
+    throw new Error("Conflicting authorization signature parity");
+  if (item.nonce === undefined || item.chainId === undefined)
+    throw new Error("Incomplete authorization");
+
   if (parity !== undefined && parity > 1n) throw new Error("Invalid authorization parity");
   const authority = mode === "file" ? item.authority : undefined;
   if (authority !== undefined && (typeof authority !== "string" || !isAddress(authority)))
@@ -125,35 +177,45 @@ function authorization(item: Record<string, unknown>, mode: "rpc" | "file"): Aut
   };
 }
 
-export async function enrichAuthorizationAuthorities(tx: TxInput): Promise<TxInput> {
+export async function enrichAuthorizationAuthorities(
+  tx: TxInput,
+  signal?: AbortSignal,
+): Promise<TxInput> {
   if (!tx.authorizationList?.length) return tx;
-  const authorizationList = await Promise.all(
-    tx.authorizationList.map(async (auth): Promise<AuthorizationItem> => {
-      if (
-        !auth.r ||
-        !auth.s ||
-        auth.yParity === undefined ||
-        !Number.isSafeInteger(Number(auth.chainId)) ||
-        !Number.isSafeInteger(Number(auth.nonce))
-      )
-        return auth;
-      try {
-        const authority = await recoverAuthorizationAddress({
-          authorization: {
-            address: auth.address,
-            chainId: Number(auth.chainId),
-            nonce: Number(auth.nonce),
-            r: padHex(auth.r, { size: 32 }),
-            s: padHex(auth.s, { size: 32 }),
-            yParity: auth.yParity,
-          },
-        });
-        return { ...auth, authority, authoritySource: "recovered" };
-      } catch {
-        return auth;
-      }
-    }),
-  );
+  const authorizationList: AuthorizationItem[] = [];
+  for (let i = 0; i < tx.authorizationList.length; i += 4) {
+    if (i) await new Promise<void>((resolve) => setImmediate(resolve));
+    signal?.throwIfAborted();
+    authorizationList.push(
+      ...(await Promise.all(
+        tx.authorizationList.slice(i, i + 4).map(async (auth): Promise<AuthorizationItem> => {
+          if (
+            !auth.r ||
+            !auth.s ||
+            auth.yParity === undefined ||
+            !Number.isSafeInteger(Number(auth.chainId)) ||
+            !Number.isSafeInteger(Number(auth.nonce))
+          )
+            return auth;
+          try {
+            const authority = await recoverAuthorizationAddress({
+              authorization: {
+                address: auth.address,
+                chainId: Number(auth.chainId),
+                nonce: Number(auth.nonce),
+                r: padHex(auth.r, { size: 32 }),
+                s: padHex(auth.s, { size: 32 }),
+                yParity: auth.yParity,
+              },
+            });
+            return { ...auth, authority, authoritySource: "recovered" };
+          } catch {
+            return auth;
+          }
+        }),
+      )),
+    );
+  }
   return { ...tx, authorizationList };
 }
 
@@ -174,16 +236,20 @@ export function parseTransactionObject(
     raw.data.toLowerCase() !== raw.input.toLowerCase()
   )
     throw new Error("Conflicting data and input");
-  if ("blobs" in raw || "blobVersionedHashes" in raw || "maxFeePerBlobGas" in raw)
-    throw new Error("Blob transactions are unsupported");
+  if (hasBlobs(raw)) throw new Error("Blob transactions are unsupported");
   const readQuantity = (key: string) => quantity(raw[key], key, mode);
   const chainId = readQuantity("chainId");
   const type = Object.entries(transactionTypes).find(
     ([key, hex]) =>
-      raw.type === hex || (mode === "file" && (raw.type === key || raw.type === Number(hex))),
+      raw.type === hex ||
+      raw.type === `0x0${hex.slice(2)}` ||
+      (mode === "file" && (raw.type === key || raw.type === Number(hex))),
   )?.[0] as TxInput["type"];
   if (raw.type !== undefined && !type) throw new Error("Unsupported transaction type");
-  if (raw.authorizationList !== undefined && !Array.isArray(raw.authorizationList))
+  if (
+    raw.authorizationList !== undefined &&
+    (!Array.isArray(raw.authorizationList) || raw.authorizationList.length > MAX_AUTHORIZATIONS)
+  )
     throw new Error("Invalid authorization list");
   const tx: TxInput = {
     from: raw.from,

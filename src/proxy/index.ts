@@ -2,7 +2,11 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { resolvePolicy } from "../policy/loader.js";
 import type { PresetName } from "../policy/presets.js";
 import type { PolicyConfig } from "../policy/schema.js";
-import { createSimulator, type SimulatorBackendOption } from "../simulator/index.js";
+import {
+  type AnvilSimulatorOptions,
+  createSimulator,
+  type SimulatorBackendOption,
+} from "../simulator/index.js";
 import type { Simulator, VetoReport } from "../types.js";
 import { handleSingleOrBatch, type JsonRpcRequest, UpstreamRpcError } from "./batch.js";
 
@@ -10,6 +14,7 @@ export type ProxyServerOptions = {
   upstreamRpcUrl: string;
   policy: PolicyConfig | PresetName | string;
   simulator?: Simulator | undefined;
+  anvilOptions?: AnvilSimulatorOptions | undefined;
   backend?: SimulatorBackendOption | undefined;
   host?: string | undefined;
   port?: number | undefined;
@@ -135,6 +140,8 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Run
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8546;
   const maxBodyBytes = options.maxBodyBytes ?? 1_048_576;
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1)
+    throw new RangeError("Invalid maximum body size");
   const upstreamTimeoutMs = options.upstreamTimeoutMs ?? 30_000;
   if (
     !Number.isSafeInteger(upstreamTimeoutMs) ||
@@ -148,146 +155,177 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Run
     createSimulator({
       rpcUrl: options.upstreamRpcUrl,
       backend: options.backend,
+      anvilOptions: options.anvilOptions,
     });
 
   const shutdown = new AbortController();
-  const server = http.createServer(async (req, res) => {
-    if (req.method !== "POST") {
-      sendJson(res, 405, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32600, message: "Only POST requests are supported" },
-      });
-      return;
-    }
-
-    const rawContentType = req.headers["content-type"] ?? "";
-    const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
-    if (mediaType !== "application/json") {
-      sendJson(res, 415, {
-        jsonrpc: "2.0",
-        id: null,
-        error: {
-          code: -32600,
-          message: "Unsupported Media Type: Content-Type must be application/json",
-        },
-      });
-      return;
-    }
-
-    const contentLengthHeader = req.headers["content-length"];
-    if (contentLengthHeader !== undefined) {
-      const declaredLength = Number(contentLengthHeader);
-      if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+  const hostname = host.includes(":") ? `[${host}]` : host;
+  const server = http.createServer(
+    { headersTimeout: 10000, requestTimeout: 30000, connectionsCheckingInterval: 1000 },
+    async (req, res) => {
+      const authority =
+        hostname.toLowerCase() + (req.socket.localPort === 80 ? "" : `:${req.socket.localPort}`);
+      const origin = req.headers.origin;
+      const rejectBody = { closeConnection: true, onFinish: () => req.destroy() };
+      if (
+        req.headers.host?.toLowerCase() !== authority ||
+        (origin !== undefined && origin !== `http://${authority}`)
+      ) {
         sendJson(
           res,
-          413,
-          {
-            jsonrpc: "2.0",
-            id: null,
-            error: { code: -32600, message: "Request body too large" },
-          },
-          { closeConnection: true, onFinish: () => req.destroy() },
+          403,
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Host or Origin" } },
+          rejectBody,
         );
         return;
       }
-    }
+      if (req.method !== "POST") {
+        sendJson(
+          res,
+          405,
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Only POST requests are supported" },
+          },
+          rejectBody,
+        );
+        return;
+      }
 
-    const disconnected = new AbortController();
-    const signal = AbortSignal.any([
-      shutdown.signal,
-      disconnected.signal,
-      AbortSignal.timeout(upstreamTimeoutMs),
-    ]);
-    const cancel = () => disconnected.abort();
-    res.once("close", cancel);
-    const expire = () =>
-      sendJson(
-        res,
-        502,
-        {
+      const rawContentType = req.headers["content-type"] ?? "";
+      const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+      if (mediaType !== "application/json") {
+        sendJson(
+          res,
+          415,
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: "Unsupported Media Type: Content-Type must be application/json",
+            },
+          },
+          rejectBody,
+        );
+        return;
+      }
+
+      const contentLengthHeader = req.headers["content-length"];
+      if (contentLengthHeader !== undefined) {
+        const declaredLength = Number(contentLengthHeader);
+        if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+          sendJson(
+            res,
+            413,
+            {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: "Request body too large" },
+            },
+            { closeConnection: true, onFinish: () => req.destroy() },
+          );
+          return;
+        }
+      }
+
+      const disconnected = new AbortController();
+      const signal = AbortSignal.any([
+        shutdown.signal,
+        disconnected.signal,
+        AbortSignal.timeout(upstreamTimeoutMs),
+      ]);
+      const cancel = () => disconnected.abort();
+      res.once("close", cancel);
+      const expire = () =>
+        sendJson(
+          res,
+          502,
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32603, message: "Upstream RPC error: request deadline exceeded" },
+          },
+          { closeConnection: true, onFinish: () => req.destroy() },
+        );
+      signal.addEventListener("abort", expire, { once: true });
+      let rawBody: string;
+      try {
+        rawBody = await readBodyWithLimit(req, maxBodyBytes);
+      } catch (err) {
+        const status = (err as { statusCode?: number }).statusCode === 413 ? 413 : 400;
+        sendJson(
+          res,
+          status,
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: err instanceof Error ? err.message : "Failed to read request body",
+            },
+          },
+          status === 413 ? { closeConnection: true, onFinish: () => req.destroy() } : {},
+        );
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        sendJson(res, 400, {
           jsonrpc: "2.0",
           id: null,
-          error: { code: -32603, message: "Upstream RPC error: request deadline exceeded" },
-        },
-        { closeConnection: true, onFinish: () => req.destroy() },
-      );
-    signal.addEventListener("abort", expire, { once: true });
-    let rawBody: string;
-    try {
-      rawBody = await readBodyWithLimit(req, maxBodyBytes);
-    } catch (err) {
-      const status = (err as { statusCode?: number }).statusCode === 413 ? 413 : 400;
-      sendJson(
-        res,
-        status,
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: {
-            code: -32600,
-            message: err instanceof Error ? err.message : "Failed to read request body",
-          },
-        },
-        status === 413 ? { closeConnection: true, onFinish: () => req.destroy() } : {},
-      );
-      return;
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawBody);
-    } catch {
-      sendJson(res, 400, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error: invalid JSON" },
-      });
-      return;
-    }
-
-    const singleRequestId =
-      !Array.isArray(parsed) && parsed && typeof parsed === "object"
-        ? ((parsed as JsonRpcRequest).id ?? null)
-        : null;
-
-    try {
-      signal.removeEventListener("abort", expire);
-      signal.throwIfAborted();
-      const handled = await withDeadline(
-        handleSingleOrBatch(options, simulator, resolvedPolicy, parsed, signal),
-        signal,
-      );
-      if (handled.isEmpty) {
-        sendNoContent(res);
-      } else {
-        sendJson(res, handled.status, handled.body);
-      }
-    } catch (err) {
-      if (err instanceof UpstreamRpcError || signal.aborted) {
-        const failure = signal.aborted
-          ? new UpstreamRpcError("Request deadline exceeded", 502)
-          : (err as UpstreamRpcError);
-        sendJson(res, failure.statusCode, {
-          jsonrpc: "2.0",
-          id: singleRequestId,
-          error: {
-            code: -32603,
-            message: `Upstream RPC error: ${failure.message}`,
-          },
+          error: { code: -32700, message: "Parse error: invalid JSON" },
         });
-      } else {
-        sendJson(res, 500, {
-          jsonrpc: "2.0",
-          id: singleRequestId,
-          error: {
-            code: -32603,
-            message: "Internal proxy error",
-          },
-        });
+        return;
       }
-    }
-  });
+
+      const singleRequestId =
+        !Array.isArray(parsed) && parsed && typeof parsed === "object"
+          ? ((parsed as JsonRpcRequest).id ?? null)
+          : null;
+
+      try {
+        signal.removeEventListener("abort", expire);
+        signal.throwIfAborted();
+        const handled = await withDeadline(
+          handleSingleOrBatch(options, simulator, resolvedPolicy, parsed, signal),
+          signal,
+        );
+        if (handled.isEmpty) {
+          sendNoContent(res);
+        } else {
+          sendJson(res, handled.status, handled.body);
+        }
+      } catch (err) {
+        if (err instanceof UpstreamRpcError || signal.aborted) {
+          const failure = signal.aborted
+            ? new UpstreamRpcError("Request deadline exceeded", 502)
+            : (err as UpstreamRpcError);
+          sendJson(res, failure.statusCode, {
+            jsonrpc: "2.0",
+            id: singleRequestId,
+            error: {
+              code: -32603,
+              message: `Upstream RPC error: ${failure.message}`,
+            },
+          });
+        } else {
+          sendJson(res, 500, {
+            jsonrpc: "2.0",
+            id: singleRequestId,
+            error: {
+              code: -32603,
+              message: "Internal proxy error",
+            },
+          });
+        }
+      }
+    },
+  );
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -306,12 +344,17 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Run
   return {
     host,
     port: addr.port,
-    url: `http://${host}:${addr.port}`,
+    url: `http://${hostname}:${addr.port}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
         shutdown.abort();
-        server.closeIdleConnections();
-        server.close((err) => (err ? reject(err) : resolve()));
+        const forceClose = setTimeout(() => server.closeAllConnections(), 1000);
+        forceClose.unref();
+        server.close((err) => {
+          clearTimeout(forceClose);
+          if (err) reject(err);
+          else resolve();
+        });
       }),
   };
 }

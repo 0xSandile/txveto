@@ -2,6 +2,26 @@
 
 All notable changes to `txveto` will be documented in this file.
 
+## 0.3.0
+
+### Migration
+
+- Requires viem `>=2.49.0 <3` for cancellation. Automatic simulators report a stable `name` of `auto`. Read `simulation.backend` for the actual backend.
+- Custom adapters must supply validated evidence. Declare `nativeTransfers` for complete synthetic ETH transfer logs. Invalid evidence and thrown exceptions block even with `failOpen`.
+- Boolean rule severity overrides activate their checks. Both write guards reject unsupported namespaced send methods and wallet execution overrides. Authorizations are limited to 64 per transaction or wallet group.
+- Policy YAML remains at version 1 and the report schema remains at version 2.
+
+### Fixed
+
+- Validate gas ceilings, fee fields, quantity bounds, signed authorization context and cumulative wallet fees. Preserve explicit zero fee rates in signed transactions.
+- Check denied Permit2 tokens and EIP-1967 targets. Prevent duplicate native effects and filter reverted wallet logs. Reject inconsistent trace positions and incomplete successful simulation responses.
+- Validate proxy request headers and deadlines, bound shutdown and handle upstream redirects and disconnects. Protect Anvil fork URLs in child arguments and preserve parent signal handlers.
+- Sanitize terminal reports and custom simulator diagnostics. Reject blank CLI options and count each check once.
+
+### Verification
+
+- Exercise the installed package, cancellation and Anvil on Node 22 and 24 in CI. Require matching stable tags and successful verification before publication.
+
 ## [0.2.0](https://github.com/0xSandile/txveto/compare/v0.1.0...v0.2.0) - 2026-12-31
 
 ### Migration

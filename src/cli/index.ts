@@ -3,7 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import { isAddress } from "viem";
-import pkg from "../../package.json" with { type: "json" };
+
 import { extractEffects } from "../extractor/index.js";
 import { formatReport, serializeReportJson, toJsonSafe } from "../formatter/index.js";
 import { vetoTransaction } from "../index.js";
@@ -12,9 +12,10 @@ import { renderPresetYaml, resolvePolicy } from "../policy/loader.js";
 import { getPreset, isPresetName, PRESET_NAMES, type PresetName } from "../policy/presets.js";
 import { startProxyServer } from "../proxy/index.js";
 import { createSimulator, type SimulatorBackendOption } from "../simulator/index.js";
-import { enrichAuthorizationAuthorities, parseTransactionObject } from "../transaction.js";
+import { parseTransactionObject } from "../transaction.js";
 import { DEMO_SCENARIOS } from "./demo-scenarios.js";
 
+declare const __TXVETO_VERSION__: string;
 const DECIMAL_UINT_RE = /^\d+$/;
 function validateBackend(value: string): SimulatorBackendOption {
   if (
@@ -87,7 +88,7 @@ async function buildTxFromFlags(opts: TxFlags) {
   if (!opts.txFile && (!from || !isAddress(from)))
     throw new Error("Provide --tx-file <json> or a valid --from <address>");
   const raw = opts.txFile ? JSON.parse(await readFile(opts.txFile, "utf8")) : fields;
-  return enrichAuthorizationAuthorities(parseTransactionObject(raw, "file"));
+  return parseTransactionObject(raw, "file");
 }
 
 export function createProgram(): Command {
@@ -96,7 +97,15 @@ export function createProgram(): Command {
   program
     .name("txveto")
     .description("Local EVM transaction simulation and declarative policy firewall")
-    .version(pkg.version);
+    .version(typeof __TXVETO_VERSION__ === "undefined" ? "development" : __TXVETO_VERSION__)
+    .hook("preAction", (_, command) => {
+      for (const [key, value] of Object.entries(command.opts())) {
+        if (typeof value === "string" && !value.trim())
+          throw new Error(
+            `Empty value for --${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`,
+          );
+      }
+    });
 
   program
     .command("demo")

@@ -107,7 +107,7 @@ async function startMockCheckRpc(mode: "allow" | "warn" | "block") {
             type: "CALL",
             from: ALICE,
             to: BOB,
-            value: "0x0",
+            value: (body.params?.[0] as { value?: string } | undefined)?.value ?? "0x0",
             gasUsed: "0x5208",
           });
           return;
@@ -367,6 +367,7 @@ describe("cli commands (in-process via createProgram)", () => {
 
 describe.runIf(existsSync(DIST_DIR) || Boolean(process.env.CI))(
   "compiled CLI binary smoke tests",
+  { timeout: 15000 },
   () => {
     it("executes `demo --json` cleanly via symlinked bin path (npx / node_modules/.bin)", async () => {
       expect(existsSync(CLI_ENTRY), "Expected built dist/cli/index.js").toBe(true);
@@ -449,5 +450,33 @@ it("reports missing fee evidence in JSON, then checks an explicit fee bound", as
   } finally {
     await rpc.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("checks the example transfer and rejects empty CLI arguments", async () => {
+  const rpc = await startMockCheckRpc("allow");
+  try {
+    const args = ["check", "--rpc", rpc.url, "--json"];
+    for (const option of ["--tx-file", "--policy", "--preset"]) {
+      const result = await runCliInProcess([...args, option, "", "--from", ALICE]);
+      expect(result.error).toBeInstanceOf(Error);
+      expect(String(result.error)).toContain("Empty value");
+    }
+    for (const name of ["safe", "agent-strict", "multisig"]) {
+      const r = await runCliInProcess([
+        ...args,
+        "--tx-file",
+        "examples/transfer.json",
+        "--policy",
+        `examples/${name}.policy.yaml`,
+      ]);
+      expect(r.exitCode).toBe(0);
+      expect(JSON.parse(r.stdout)).toMatchObject({
+        decision: "ALLOW",
+        tx: { gas: "21000", value: "10000000000000000" },
+      });
+    }
+  } finally {
+    await rpc.close();
   }
 });

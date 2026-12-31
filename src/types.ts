@@ -61,9 +61,10 @@ export type AccountStateDiff = {
   storageDiffs: readonly StorageDiff[];
 };
 
-export type SimulationBackend = "eth_simulateV1" | "debug_traceCall" | "anvil" | "custom";
+export type SimulationBackend = "eth_simulateV1" | "debug_traceCall" | "anvil" | "custom" | "auto";
 
 export type SimulationCapabilities = {
+  nativeTransfers?: boolean | undefined;
   callTrace: boolean;
   stateDiffs: boolean;
 };
@@ -191,7 +192,7 @@ export type PolicyFinding = {
 export type RuleCheck = {
   rule: string;
   status: "passed" | "incomplete" | "WARN" | "BLOCK";
-  missing?: readonly string[];
+  missing?: readonly string[] | undefined;
 };
 
 export type VetoReport = {

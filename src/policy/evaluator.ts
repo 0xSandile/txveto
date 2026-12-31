@@ -1,4 +1,7 @@
 import { formatEther, parseEther } from "viem";
+import { ZERO_ADDRESS } from "../constants.js";
+import { extractEffects } from "../extractor/index.js";
+import { validateContext } from "../transaction.js";
 import type {
   PolicyAction,
   PolicyFinding,
@@ -88,7 +91,9 @@ export function checkLimits(
       push(
         "max-gas-fee-eth",
         "BLOCK",
-        `Cannot establish maximum execution fee. Supply ${missingFees.join(" and ")}.`,
+        missingFees.length
+          ? `Cannot establish maximum execution fee. Supply ${missingFees.join(" and ")}.`
+          : "Cannot establish maximum execution fee with inconsistent gas evidence.",
         { missing: missingFees },
       );
     } else {
@@ -153,6 +158,38 @@ export function evaluatePolicy(
     });
   };
 
+  const invalid = validateContext(tx);
+  const inconsistentGas =
+    simulation.ok &&
+    tx.gas !== undefined &&
+    simulation.gasUsed !== undefined &&
+    simulation.gasUsed > tx.gas;
+  if (invalid || inconsistentGas) {
+    simulation = {
+      ok: false,
+      backend: simulation.backend,
+      failure: invalid ? "invalid-transaction" : "invalid-response",
+      error: invalid ?? "Simulated gas used exceeds transaction gas limit",
+      logs: [],
+      stateDiffs: [],
+    };
+    effects = extractEffects({ from: ZERO_ADDRESS }, simulation);
+    if (invalid) {
+      // An invalid typed input cannot safely participate in address or fee checks.
+      return {
+        schemaVersion: 2,
+        policyName: policy.name ?? "custom",
+        tx,
+        simulation,
+        effects,
+        checks: [{ rule: "invalid-transaction", status: "BLOCK" }],
+        findings: [{ rule: "invalid-transaction", severity: "BLOCK", message: invalid }],
+        coverage: "failed",
+        decision: "BLOCK",
+        evaluatedAt: new Date().toISOString(),
+      };
+    }
+  }
   const plan = planChecks(tx, simulation, rules);
   const {
     proxySeverity,
@@ -165,6 +202,7 @@ export function evaluatePolicy(
     const hardFailure =
       simulation.failure === "invalid-transaction" ||
       simulation.failure === "chain-mismatch" ||
+      simulation.failure === "invalid-response" ||
       simulation.failure === "cancelled";
     if (hardFailure) {
       findings.push({
@@ -180,10 +218,7 @@ export function evaluatePolicy(
         { backend: simulation.backend, failOpen: policy.failOpen },
       );
     }
-  } else if (
-    !rules.allowPartialSimulation &&
-    affectedRules.some((rule) => rule !== "max-gas-fee-eth")
-  ) {
+  } else if (!rules.allowPartialSimulation && affectedRules.length > 0) {
     push(
       "insufficient-simulation-coverage",
       "BLOCK",
@@ -193,7 +228,7 @@ export function evaluatePolicy(
   }
 
   // Revert check
-  if (effects.reverted && !rules.allowRevert) {
+  if (effects.reverted && plan.checkRevert) {
     push(
       "tx-reverted",
       "BLOCK",
@@ -203,7 +238,7 @@ export function evaluatePolicy(
   }
 
   checkTargets(tx, effects, rules, push);
-  const maxExecutionFeeWei = executionFee(tx);
+  const maxExecutionFeeWei = inconsistentGas ? undefined : executionFee(tx);
   checkLimits(tx, effects, policy, maxExecutionFeeWei, plan.missingFees, findings);
   // Approvals & spenders
   const allowedSpenders = rules.allowedSpenders?.map(lc);
@@ -211,7 +246,7 @@ export function evaluatePolicy(
     const isRevocation = isApprovalRevocation(approval);
 
     if (
-      rules.denyUnlimitedApproval &&
+      plan.unlimited &&
       (approval.standard === "ERC20" || approval.standard === "PERMIT2") &&
       approval.isUnlimited
     ) {
@@ -231,11 +266,7 @@ export function evaluatePolicy(
       );
     }
 
-    if (
-      rules.denyApprovalForAll &&
-      approval.standard === "ERC721/1155" &&
-      approval.approved === true
-    ) {
+    if (plan.approvalForAll && approval.standard === "ERC721/1155" && approval.approved === true) {
       push(
         "deny-approval-for-all",
         "BLOCK",
@@ -331,7 +362,7 @@ export function evaluatePolicy(
   }
 
   // SELFDESTRUCT
-  if (rules.denySelfDestruct && effects.selfDestructs.length > 0) {
+  if (plan.selfDestruct && effects.selfDestructs.length > 0) {
     for (const sd of effects.selfDestructs) {
       push(
         "deny-self-destruct",
@@ -349,7 +380,11 @@ export function evaluatePolicy(
     schemaVersion: 2,
     policyName: policy.name ?? "custom",
     checks: plan.summarize(findings),
-    coverage: !simulation.ok ? "failed" : affectedRules.length ? "partial" : "complete",
+    coverage: !simulation.ok
+      ? "failed"
+      : affectedRules.length || plan.missingFees.length
+        ? "partial"
+        : "complete",
     maxExecutionFeeWei,
     decision: computeDecision(findings),
     tx,

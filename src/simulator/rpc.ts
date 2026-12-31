@@ -1,6 +1,6 @@
 import { type PublicClient, toHex } from "viem";
 import { z } from "zod";
-import { transactionTypes, validateContext } from "../transaction.js";
+import { transactionTypes, validateLiveContext } from "../transaction.js";
 import type { SimulationResult, TxInput } from "../types.js";
 
 const asHex = (value: string) => value as `0x${string}`;
@@ -41,7 +41,7 @@ export class SimulationError extends Error {
 }
 
 export async function prepareCall(client: PublicClient, tx: TxInput, signal?: AbortSignal) {
-  const error = validateContext(tx);
+  const error = validateLiveContext(tx);
   if (error) throw new SimulationError("invalid-transaction", error);
   const raw = await client.request({ method: "eth_chainId" }, { signal });
   const chainId = Number(hexQuantity.parse(raw));
@@ -143,5 +143,13 @@ export function rpcFailure(
     if (isMethodUnsupportedError(err)) failure = "unsupported-method";
     error = `${method} ${failure === "unsupported-method" ? "unsupported" : "request failed"}${status ? ` (HTTP ${status})` : ""}${codes.length ? ` (code ${codes[0]})` : ""}`;
   }
-  return { ok: false, backend, failure, failedMethod: method, error, logs: [], stateDiffs: [] };
+  return {
+    ok: false,
+    backend,
+    failure,
+    failedMethod: failure === "invalid-transaction" ? undefined : method,
+    error,
+    logs: [],
+    stateDiffs: [],
+  };
 }

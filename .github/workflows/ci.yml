@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -17,13 +18,13 @@ jobs:
         node-version: [22, 24]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v5
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node-version }}
           cache: pnpm
@@ -47,7 +48,6 @@ jobs:
         run: pnpm run test:package
 
       - name: Verify RPC and fork behavior on local Anvil
-        if: matrix.node-version == 24
         run: |
           npm install --prefix "$RUNNER_TEMP/txveto-foundry" --ignore-scripts --no-audit --no-fund @foundry-rs/anvil-linux-amd64@1.7.1
           export PATH="$RUNNER_TEMP/txveto-foundry/node_modules/@foundry-rs/anvil-linux-amd64/bin:$PATH"

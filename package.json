@@ -1,6 +1,6 @@
 {
   "name": "txveto",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local EVM transaction simulation and declarative policy firewall for AI agents, multisigs, and CI.",
   "type": "module",
   "license": "MIT",
@@ -69,7 +69,7 @@
     "prepublishOnly": "npm run typecheck && npm run lint && npm run build && npm run test"
   },
   "peerDependencies": {
-    "viem": ">=2.24.0 <3.0.0"
+    "viem": ">=2.49.0 <3.0.0"
   },
   "dependencies": {
     "commander": "^15.1.0",

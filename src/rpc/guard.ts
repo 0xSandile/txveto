@@ -6,15 +6,16 @@ import {
   type TransactionSerialized,
 } from "viem";
 import { ZERO_ADDRESS } from "../constants.js";
-
 import { inspectTransaction } from "../inspection.js";
 import { inspectGroup } from "../policy/group.js";
 import { resolvePolicy } from "../policy/loader.js";
 import type { PresetName } from "../policy/presets.js";
 import type { PolicyConfig } from "../policy/schema.js";
+import { backendName } from "../simulator/evidence.js";
 import {
   enrichAuthorizationAuthorities,
   isEvenHex,
+  MAX_AUTHORIZATIONS,
   parseTransactionObject,
   validateContext,
 } from "../transaction.js";
@@ -55,7 +56,7 @@ export type RawRpcTxObject = {
   authorizationList?: readonly RawRpcAuthorization[] | undefined;
 };
 
-export const INSPECTED_WRITE_METHODS: ReadonlySet<string> = new Set([
+const supportedWrites = new Set([
   "eth_sendTransaction",
   "eth_sendRawTransaction",
   "eth_sendRawTransactionSync",
@@ -63,8 +64,14 @@ export const INSPECTED_WRITE_METHODS: ReadonlySet<string> = new Set([
   "wallet_sendCalls",
 ]);
 
+export const INSPECTED_WRITE_METHODS: ReadonlySet<string> = new Set(supportedWrites);
+
+export function isWriteMethod(method: string) {
+  return /^[a-z0-9_.-]+_send/i.test(method);
+}
+
 export function isInspectedWriteMethod(method: string): boolean {
-  return INSPECTED_WRITE_METHODS.has(method);
+  return supportedWrites.has(method);
 }
 
 export function txInputFromRpcObject(raw: RawRpcTxObject): TxInput | undefined {
@@ -75,19 +82,21 @@ export function txInputFromRpcObject(raw: RawRpcTxObject): TxInput | undefined {
   }
 }
 
-export async function txInputFromRawSignedTx(rawHex: Hex): Promise<TxInput> {
-  if (!isEvenHex(rawHex)) {
+export async function txInputFromRawSignedTx(rawHex: Hex, signal?: AbortSignal): Promise<TxInput> {
+  if (rawHex.length > 2 * 1024 * 1024 + 2 || !isEvenHex(rawHex)) {
     throw new Error("Signed transaction must be an even-length 0x-prefixed hex string");
   }
   const serialized = rawHex as TransactionSerialized;
   const parsed = parseTransaction(serialized);
+  if ("authorizationList" in parsed && (parsed.authorizationList?.length ?? 0) > MAX_AUTHORIZATIONS)
+    throw new Error("Oversized authorization list");
+  signal?.throwIfAborted();
   const from = await recoverTransactionAddress({ serializedTransaction: serialized });
 
   const authorizationList: AuthorizationItem[] = [];
   if ("authorizationList" in parsed && Array.isArray(parsed.authorizationList)) {
     for (const auth of parsed.authorizationList) {
-      // viem 2.24 named this field contractAddress in parsed type-4 envelopes.
-      const address = auth?.address ?? (auth as { contractAddress?: unknown })?.contractAddress;
+      const address = auth?.address;
       if (!auth || typeof address !== "string" || !isAddress(address)) {
         throw new Error("Invalid authorizationList entry in signed EIP-7702 transaction");
       }
@@ -131,16 +140,17 @@ export async function txInputFromRawSignedTx(rawHex: Hex): Promise<TxInput> {
     ...(parsed.to !== undefined ? { to: parsed.to } : {}),
     ...(parsed.data !== undefined ? { data: parsed.data } : {}),
     ...(parsed.value !== undefined ? { value: parsed.value } : {}),
-    ...(parsed.gas !== undefined ? { gas: parsed.gas } : {}),
-    ...(gasPrice !== undefined ? { gasPrice } : {}),
-    ...(maxFeePerGas !== undefined ? { maxFeePerGas } : {}),
-    ...(maxPriorityFeePerGas !== undefined ? { maxPriorityFeePerGas } : {}),
+    gas: parsed.gas ?? 0n,
+    // In a recovered signed envelope the RLP fee slots are mandatory. Empty means zero.
+    ...(parsed.type === "legacy" || parsed.type === "eip2930"
+      ? { gasPrice: gasPrice ?? 0n }
+      : { maxFeePerGas: maxFeePerGas ?? 0n, maxPriorityFeePerGas: maxPriorityFeePerGas ?? 0n }),
     ...(parsed.chainId !== undefined ? { chainId: parsed.chainId } : {}),
     ...(authorizationList.length > 0 ? { authorizationList } : {}),
   };
   const error = validateContext(tx);
   if (error) throw new Error(error);
-  return enrichAuthorizationAuthorities(tx);
+  return enrichAuthorizationAuthorities(tx, signal);
 }
 
 function buildInvalidTxReport(
@@ -160,7 +170,8 @@ function buildInvalidTxReport(
     tx: { from: ZERO_ADDRESS },
     simulation: {
       ok: false,
-      backend: options.simulator.name,
+      backend: backendName(options.simulator),
+      failure: rule === "invalid-transaction" ? "invalid-transaction" : "invalid-response",
       error: errorMessage,
       logs: [],
       stateDiffs: [],
@@ -189,6 +200,15 @@ function buildInvalidTxReport(
   };
 }
 
+function unsupportedCapabilities(value: object) {
+  const caps = Reflect.get(value, "capabilities");
+  return (
+    "dataSuffix" in value ||
+    (caps !== undefined &&
+      (!caps || typeof caps !== "object" || Array.isArray(caps) || Object.keys(caps).length > 0))
+  );
+}
+
 async function inspectWalletSendCalls(
   param: unknown,
   options: TxVetoGuardOptions,
@@ -199,18 +219,33 @@ async function inspectWalletSendCalls(
       options,
       policy,
       "Invalid wallet_sendCalls payload",
-      "Expected a valid wallet sender and nonempty calls list",
+      "Wallet calls require a consistent sender and chain, valid transactions and no unsupported capabilities",
     );
   if (!param || typeof param !== "object" || Array.isArray(param)) return invalid();
   const { from, chainId, calls } = param as { from?: unknown; chainId?: unknown; calls?: unknown };
   if (typeof from !== "string" || !isAddress(from) || !Array.isArray(calls) || !calls.length)
     return invalid();
+  if (chainId === null || unsupportedCapabilities(param)) return invalid();
+  let authorizations = 0;
   const txs: TxInput[] = [];
   for (const call of calls) {
     if (!call || typeof call !== "object" || Array.isArray(call)) return invalid();
-    const tx = txInputFromRpcObject({ ...call, from, chainId: chainId ?? call.chainId });
+    if (
+      unsupportedCapabilities(call) ||
+      call.chainId === null ||
+      (call.from !== undefined &&
+        (typeof call.from !== "string" || call.from.toLowerCase() !== from.toLowerCase())) ||
+      (call.chainId !== undefined && call.chainId !== chainId)
+    )
+      return invalid();
+    const tx = txInputFromRpcObject({ ...call, from, chainId });
     if (!tx) return invalid();
-    txs.push(await enrichAuthorizationAuthorities(tx));
+    authorizations += tx.authorizationList?.length ?? 0;
+    if (authorizations > MAX_AUTHORIZATIONS) return invalid();
+    if (tx.authorizationList && authorizations > tx.authorizationList.length)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    options.signal?.throwIfAborted();
+    txs.push(await enrichAuthorizationAuthorities(tx, options.signal));
   }
   const first = txs[0];
   if (!first) return invalid();
@@ -239,7 +274,7 @@ export async function inspectRpcWriteMethod(
   params: unknown,
   options: TxVetoGuardOptions,
 ): Promise<VetoReport | undefined> {
-  if (!isInspectedWriteMethod(method)) return;
+  if (!isWriteMethod(method)) return;
   return inspectResolvedWrite(method, params, options, await resolvePolicy(options.policy));
 }
 
@@ -249,20 +284,27 @@ export async function inspectResolvedWrite(
   options: TxVetoGuardOptions,
   policy: PolicyConfig,
 ): Promise<VetoReport | undefined> {
-  if (!isInspectedWriteMethod(method)) return;
+  if (!isWriteMethod(method)) return;
   options.signal?.throwIfAborted();
   const first = Array.isArray(params) ? params[0] : undefined;
   let report: VetoReport;
-  if (method === "wallet_sendCalls") {
+  if (!isInspectedWriteMethod(method)) {
+    report = buildInvalidTxReport(
+      options,
+      policy,
+      "Unsupported write method",
+      "Unsupported write method blocked",
+    );
+  } else if (method === "wallet_sendCalls") {
     report = await inspectWalletSendCalls(first, options, policy);
   } else {
     let tx: TxInput | undefined;
     if (method === "eth_sendTransaction" || method === "wallet_sendTransaction") {
       const parsed = txInputFromRpcObject(first);
-      if (parsed) tx = await enrichAuthorizationAuthorities(parsed);
+      if (parsed) tx = await enrichAuthorizationAuthorities(parsed, options.signal);
     } else if (isEvenHex(first)) {
       try {
-        tx = await txInputFromRawSignedTx(first);
+        tx = await txInputFromRawSignedTx(first, options.signal);
       } catch {
         // Decoder messages may contain the entire signed transaction.
       }

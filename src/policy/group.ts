@@ -1,5 +1,5 @@
 import { extractEffects } from "../extractor/index.js";
-import { validEvidence } from "../simulator/evidence.js";
+import { parseEvidence } from "../simulator/evidence.js";
 import type {
   PolicyFinding,
   RuleCheck,
@@ -14,6 +14,7 @@ import type { PolicyConfig } from "./schema.js";
 function mergeEffects(children: VetoReport[]): TransactionEffects {
   const effects = children.map((c) => c.effects);
   return {
+    revertReason: effects.find((e) => e.reverted)?.revertReason,
     reverted: effects.some((e) => e.reverted),
     nativeTransfers: effects.flatMap((e) => e.nativeTransfers),
     erc20Transfers: effects.flatMap((e) => e.erc20Transfers),
@@ -36,23 +37,18 @@ export async function inspectGroup(
   signal?: AbortSignal,
 ): Promise<VetoReport | undefined> {
   if (!simulator.simulateCalls) return;
-  const results = await simulator.simulateCalls(calls, signal);
+  const raw = await simulator.simulateCalls(structuredClone(calls), signal);
+  if (!Array.isArray(raw) || raw.length !== calls.length) return;
+  const results = calls.map((tx, i) => parseEvidence(tx, raw[i], simulator));
   const first = results[0];
   const sender = calls[0]?.from;
-  if (
-    !sender ||
-    !first ||
-    results.length !== calls.length ||
-    first.chainId === undefined ||
-    first.blockNumber === undefined
-  )
-    return;
+  if (!sender || !first || first.chainId === undefined || first.blockNumber === undefined) return;
   const children: VetoReport[] = [];
   for (const [index, tx] of calls.entries()) {
     const sim = results[index];
     if (
       !sim?.ok ||
-      !validEvidence(tx, sim) ||
+      tx.from.toLowerCase() !== sender.toLowerCase() ||
       sim.chainId !== first.chainId ||
       sim.blockNumber !== first.blockNumber ||
       (tx.chainId !== undefined && tx.chainId !== sim.chainId)
@@ -61,6 +57,7 @@ export async function inspectGroup(
     children.push(evaluatePolicy(tx, sim, extractEffects(tx, sim), policy));
   }
   const tx: TxInput = { from: sender, chainId: first.chainId };
+  const failed = children.find((c) => !c.simulation.ok);
   const effects = mergeEffects(children);
   const maxExecutionFeeWei = children.every((c) => c.maxExecutionFeeWei !== undefined)
     ? children.reduce((sum, c) => sum + (c.maxExecutionFeeWei ?? 0n), 0n)
@@ -80,11 +77,24 @@ export async function inspectGroup(
     }
     for (const check of child.checks) {
       if (limits.has(check.rule)) {
-        if (check.missing || !combined.has(check.rule)) combined.set(check.rule, check);
+        const prior = combined.get(check.rule);
+        if (!prior) combined.set(check.rule, check);
+        else if (check.missing)
+          combined.set(check.rule, {
+            ...check,
+            missing: [...new Set([...(prior.missing ?? []), ...check.missing])],
+          });
       } else checks.push({ ...check, rule: `calls[${index}].${check.rule}` });
     }
   }
-  checkLimits(tx, effects, policy, maxExecutionFeeWei, ["gas and fee per call"], findings);
+  checkLimits(
+    tx,
+    effects,
+    policy,
+    maxExecutionFeeWei,
+    [...(combined.get("max-gas-fee-eth")?.missing ?? [])],
+    findings,
+  );
   for (const check of combined.values()) {
     checks.push({
       ...check,
@@ -104,14 +114,28 @@ export async function inspectGroup(
     effects,
     maxExecutionFeeWei,
     simulation: {
-      ok: true,
+      ok: !failed,
+      failure: failed?.simulation.failure,
+      error: failed?.simulation.error,
       backend: simulator.name,
       chainId: first.chainId,
       blockNumber: first.blockNumber,
-      logs: results.flatMap((r) => r.logs),
-      stateDiffs: results.flatMap((r) => r.stateDiffs),
+      capabilities: {
+        callTrace: children.every(
+          (c) => c.simulation.capabilities?.callTrace && c.simulation.callTrace,
+        ),
+        stateDiffs: children.every((c) => c.simulation.capabilities?.stateDiffs),
+        nativeTransfers: children.every((c) => c.simulation.capabilities?.nativeTransfers),
+      },
+      revertReason: effects.revertReason,
+      logs: children.flatMap((c) => (c.effects.reverted ? [] : c.simulation.logs)),
+      stateDiffs: children.flatMap((c) => c.simulation.stateDiffs),
     },
-    coverage: children.every((c) => c.coverage === "complete") ? "complete" : "partial",
+    coverage: failed
+      ? "failed"
+      : children.every((c) => c.coverage === "complete")
+        ? "complete"
+        : "partial",
     decision: computeDecision(findings),
     evaluatedAt: new Date().toISOString(),
   };
