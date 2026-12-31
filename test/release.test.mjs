@@ -68,6 +68,20 @@ it.each([
   { runs: { workflow_runs: [] } },
   { runs: { workflow_runs: [{ head_sha: sha, conclusion: "failure" }] } },
   { settings: { protection_rules: [] } },
+  {
+    settings: {
+      ...settings,
+      protection_rules: [
+        {
+          type: "required_reviewers",
+          reviewers: [
+            { type: "User", reviewer: owner },
+            { type: "User", reviewer: { login: "another" } },
+          ],
+        },
+      ],
+    },
+  },
   { branches: { total_count: 2 } },
 ])("rejects unsafe publication inputs %#", (options) => {
   expect(() => verify(options)).toThrow();
@@ -123,4 +137,21 @@ it("creates the protections once and verifies subsequent runs without overwritin
   expect(main.rules).toEqual(rulesets[0].rules);
   main.enforcement = "disabled";
   expect(() => configure(api)).toThrow("Review existing ruleset");
+});
+
+it("requires all CI jobs and the separate CodeQL result on main", () => {
+  const workflow = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
+  const { verify, audit, codeql } = workflow.jobs;
+  const contexts = rulesets[0].rules.find((r) => r.type === "required_status_checks").parameters;
+  expect(contexts.strict_required_status_checks_policy).toBe(true);
+  expect(contexts.required_status_checks).toEqual([
+    ...[
+      ...verify.strategy.matrix["node-version"].map((v) => `verify (${v})`),
+      audit.name,
+      codeql.name,
+    ].map((context) => ({ context, integration_id: 15368 })),
+    { context: "CodeQL", integration_id: 57789 },
+  ]);
+  expect(rulesets[0].bypass_actors).toEqual([]);
+  expect(rulesets[0].rules).toContainEqual(expect.objectContaining({ type: "pull_request" }));
 });

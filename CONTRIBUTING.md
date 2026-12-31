@@ -59,7 +59,7 @@ node integration/configure-github.mjs
 node integration/configure-github.mjs --apply
 ```
 
-The script creates two active rulesets with no bypass actors. Main requires a PR with resolved conversations, an up-to-date branch, and the four GitHub Actions checks defined in CI. Direct pushes, force pushes and deletion are blocked. Version tags matching `v*` may be created but cannot be moved or deleted. The sole maintainer can merge without another approver. Increase the approval count when another reviewer joins.
+The script creates two active rulesets with no bypass actors. Main requires a PR with resolved conversations, an up-to-date branch, and the four CI jobs plus the separate CodeQL findings check. Direct pushes, force pushes and deletion are blocked. Version tags matching `v*` may be created but cannot be moved or deleted. The sole maintainer can merge without another approver. Increase the approval count when another reviewer joins.
 
 The script also configures an `npm` environment restricted to main with the owner as required reviewer. The owner may approve their own manual run. Conflicting settings require manual review. Check Settings → Rules → Rulesets and Settings → Environments before relying on enforcement.
 

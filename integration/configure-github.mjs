@@ -29,8 +29,11 @@ export const rulesets = [
         type: "required_status_checks",
         parameters: {
           strict_required_status_checks_policy: true,
-          // 15368 is the GitHub Actions app, as reported by the repository's check runs.
-          required_status_checks: checks.map((context) => ({ context, integration_id: 15368 })),
+          // GitHub Actions reports job completion. Advanced Security reports the findings separately.
+          required_status_checks: [
+            ...checks.map((context) => ({ context, integration_id: 15368 })),
+            { context: "CodeQL", integration_id: 57789 },
+          ],
         },
       },
     ],
@@ -80,7 +83,8 @@ export function configure(api) {
   const review = env.protection_rules.find((rule) => rule.type === "required_reviewers");
   if (
     !env.deployment_branch_policy?.custom_branch_policies ||
-    !review?.reviewers.some((r) => r.type === "User" && r.reviewer.id === repository.owner.id)
+    review?.reviewers?.length !== 1 ||
+    !review.reviewers.some((r) => r.type === "User" && r.reviewer.id === repository.owner.id)
   )
     throw new Error("Review the existing npm environment and require owner approval");
   const path = "/environments/npm/deployment-branch-policies";
@@ -111,6 +115,11 @@ function matches(actual, expected) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (process.argv[2] === "--apply") configure(request);
-  else console.log(JSON.stringify(rulesets, null, 2));
+  try {
+    if (process.argv[2] === "--apply") configure(request);
+    else console.log(JSON.stringify(rulesets, null, 2));
+  } catch (err) {
+    console.error(err.message);
+    process.exitCode = 1;
+  }
 }

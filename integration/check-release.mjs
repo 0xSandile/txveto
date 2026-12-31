@@ -43,7 +43,8 @@ export function checkRelease(env, git, api) {
     (r) => r.type === "required_reviewers",
   )?.reviewers;
   if (
-    !reviewers?.some(
+    reviewers?.length !== 1 ||
+    !reviewers.some(
       (r) => r.type === "User" && r.reviewer.login.toLowerCase() === owner.toLowerCase(),
     ) ||
     !environment.deployment_branch_policy?.custom_branch_policies
