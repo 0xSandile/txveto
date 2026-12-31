@@ -25,7 +25,7 @@ jobs:
     outputs:
       sha: ${{ steps.guard.outputs.sha }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -43,12 +43,12 @@ jobs:
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
-      - uses: pnpm/action-setup@v5
-      - uses: actions/setup-node@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: pnpm install --frozen-lockfile
@@ -76,7 +76,7 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -86,10 +86,10 @@ jobs:
           VERSION: ${{ inputs.version }}
           EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
         run: node integration/check-release.mjs
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           name: npm-package
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           package-manager-cache: false
