@@ -1,0 +1,185 @@
+import type { Address, Hex } from "viem";
+
+export type { Address, Hex };
+
+export type AuthorizationItem = {
+  chainId: bigint | number;
+  address: Address;
+  nonce: bigint | number;
+  r?: Hex | undefined;
+  s?: Hex | undefined;
+  yParity?: number | undefined;
+  authority?: Address | undefined;
+};
+
+export type TxInput = {
+  from: Address;
+  to?: Address | null | undefined;
+  data?: Hex | undefined;
+  value?: bigint | undefined;
+  gas?: bigint | undefined;
+  gasPrice?: bigint | undefined;
+  maxFeePerGas?: bigint | undefined;
+  maxPriorityFeePerGas?: bigint | undefined;
+  chainId?: number | undefined;
+  authorizationList?: readonly AuthorizationItem[] | undefined;
+};
+
+export type SimulatedLog = {
+  address: Address;
+  topics: readonly Hex[];
+  data: Hex;
+};
+
+export type CallFrame = {
+  type: string;
+  from: Address;
+  to?: Address | undefined;
+  value?: bigint | undefined;
+  input?: Hex | undefined;
+  output?: Hex | undefined;
+  error?: string | undefined;
+  calls?: readonly CallFrame[] | undefined;
+};
+
+export type StorageDiff = {
+  slot: Hex;
+  pre: Hex;
+  post: Hex;
+};
+
+export type AccountStateDiff = {
+  address: Address;
+  preBalance?: bigint | undefined;
+  postBalance?: bigint | undefined;
+  preCode?: Hex | undefined;
+  postCode?: Hex | undefined;
+  storageDiffs: readonly StorageDiff[];
+};
+
+export type SimulationBackend = "eth_simulateV1" | "debug_traceCall" | "anvil" | "custom";
+
+export type SimulationCapabilities = {
+  callTrace: boolean;
+  stateDiffs: boolean;
+};
+
+export type SimulationResult = {
+  ok: boolean;
+  backend: SimulationBackend;
+  capabilities?: SimulationCapabilities | undefined;
+  blockNumber?: bigint | undefined;
+  gasUsed?: bigint | undefined;
+  revertReason?: string | undefined;
+  error?: string | undefined;
+  logs: readonly SimulatedLog[];
+  callTrace?: CallFrame | undefined;
+  stateDiffs: readonly AccountStateDiff[];
+};
+
+export type NativeTransferEffect = {
+  from: Address;
+  to: Address | null;
+  value: bigint;
+};
+
+export type Erc20TransferEffect = {
+  token: Address;
+  from: Address;
+  to: Address;
+  amount: bigint;
+};
+
+export type Erc721TransferEffect = {
+  token: Address;
+  from: Address;
+  to: Address;
+  tokenId: bigint;
+};
+
+export type Erc1155TransferEffect = {
+  token: Address;
+  operator: Address;
+  from: Address;
+  to: Address;
+  id: bigint;
+  amount: bigint;
+};
+
+export type ApprovalEffect = {
+  standard: "ERC20" | "ERC721" | "ERC721/1155" | "PERMIT2";
+  token: Address;
+  owner: Address;
+  spender: Address;
+  amount?: bigint | undefined;
+  tokenId?: bigint | undefined;
+  approved?: boolean | undefined;
+  expiration?: bigint | undefined;
+  isUnlimited: boolean;
+};
+
+export type ProxySlotName = "implementation" | "admin" | "beacon";
+
+export type ProxySlotChangeEffect = {
+  contract: Address;
+  slotName: ProxySlotName;
+  slot: Hex;
+  before: Hex;
+  after: Hex;
+};
+
+export type Eip7702DelegationEffect = {
+  account: Address;
+  delegate: Address;
+  source: "authorizationList" | "stateDiff";
+};
+
+export type DelegateCallEffect = {
+  caller: Address;
+  target: Address;
+};
+
+export type SelfDestructEffect = {
+  contract: Address;
+  beneficiary?: Address | undefined;
+};
+
+export type TransactionEffects = {
+  reverted: boolean;
+  revertReason?: string | undefined;
+  nativeTransfers: readonly NativeTransferEffect[];
+  erc20Transfers: readonly Erc20TransferEffect[];
+  erc721Transfers: readonly Erc721TransferEffect[];
+  erc1155Transfers: readonly Erc1155TransferEffect[];
+  approvals: readonly ApprovalEffect[];
+  proxySlotChanges: readonly ProxySlotChangeEffect[];
+  eip7702Delegations: readonly Eip7702DelegationEffect[];
+  delegateCalls: readonly DelegateCallEffect[];
+  selfDestructs: readonly SelfDestructEffect[];
+  touchedContracts: readonly Address[];
+};
+
+export type PolicyAction = "ALLOW" | "WARN" | "BLOCK";
+
+export type RuleSeverity = "WARN" | "BLOCK";
+
+export type PolicyFinding = {
+  rule: string;
+  severity: RuleSeverity;
+  message: string;
+  details?: Record<string, unknown> | undefined;
+};
+
+export type VetoReport = {
+  decision: PolicyAction;
+  tx: TxInput;
+  simulation: SimulationResult;
+  effects: TransactionEffects;
+  findings: readonly PolicyFinding[];
+  evaluatedAt: string;
+};
+
+export interface Simulator {
+  readonly name: SimulationBackend;
+  simulate(tx: TxInput): Promise<SimulationResult>;
+}

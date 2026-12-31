@@ -1,0 +1,15 @@
+# Multisig / Safe policy preset (warns on upgrades & delegatecall instead of blocking)
+version: 1
+name: multisig
+failOpen: false
+rules:
+  allowRevert: false
+  denyUnlimitedApproval: true
+  denyApprovalForAll: true
+  denyProxyUpgrade: false
+  denyEip7702Delegation: true
+  denyDelegateCall: false
+  warnOnDelegateCall: true
+  denySelfDestruct: true
+  severityOverrides:
+    proxy-upgrade: WARN

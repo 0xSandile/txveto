@@ -1,0 +1,83 @@
+{
+  "name": "txveto",
+  "version": "0.1.0",
+  "description": "Local EVM transaction simulation and declarative policy firewall for AI agents, multisigs, and CI.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Sandile Moyo <https://github.com/0xSandile>",
+  "homepage": "https://github.com/0xSandile/txveto#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xSandile/txveto.git"
+  },
+  "bugs": {
+    "url": "https://github.com/0xSandile/txveto/issues"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "keywords": [
+    "ethereum",
+    "evm",
+    "viem",
+    "security",
+    "simulation",
+    "firewall",
+    "policy",
+    "eip-7702",
+    "safe",
+    "ai-agent"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "packageManager": "pnpm@10.30.0",
+  "bin": {
+    "txveto": "./dist/cli/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "examples"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./viem": {
+      "types": "./dist/viem/index.d.ts",
+      "import": "./dist/viem/index.js"
+    },
+    "./proxy": {
+      "types": "./dist/proxy/index.d.ts",
+      "import": "./dist/proxy/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsup",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm run typecheck && pnpm run lint && pnpm run build && pnpm run test"
+  },
+  "peerDependencies": {
+    "viem": ">=2.23.0 <3.0.0"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "picocolors": "^1.1.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@types/node": "^22.0.0",
+    "tsup": "^9.0.0",
+    "typescript": "^5.9.3",
+    "viem": "^2.58.16",
+    "vitest": "^5.1.2"
+  }
+}
