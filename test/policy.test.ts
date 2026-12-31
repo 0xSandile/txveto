@@ -34,6 +34,8 @@ function okSim(overrides: Partial<SimulationResult> = {}): SimulationResult {
   return {
     ok: true,
     backend: "custom",
+    capabilities: { callTrace: true, stateDiffs: true },
+    callTrace: { type: "CALL", from: ALICE, to: TOKEN },
     logs: [],
     stateDiffs: [],
     ...overrides,
@@ -665,6 +667,7 @@ rules:
     expect(blockReport.decision).toBe("BLOCK");
     expect(blockReport.findings).toHaveLength(1);
     expect(blockReport.findings[0]?.message).toContain("denied by policy");
+    expect(blockReport.findings[0]?.message).toContain("DELEGATECALL/CALLCODE");
 
     // Override WARN on denyDelegateCall: true deduplicates and uses WARN wording
     const downgradeWarnPolicy = loadPolicyFromYaml(`

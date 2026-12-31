@@ -90,17 +90,7 @@ export const policyRulesSchema = z
     denySelfDestruct: z.boolean().default(true),
     severityOverrides: z.partialRecord(policyRuleIdSchema, ruleSeveritySchema).optional(),
   })
-  .default({
-    allowRevert: false,
-    allowPartialSimulation: false,
-    denyUnlimitedApproval: true,
-    denyApprovalForAll: true,
-    denyProxyUpgrade: true,
-    denyEip7702Delegation: true,
-    denyDelegateCall: false,
-    warnOnDelegateCall: true,
-    denySelfDestruct: true,
-  });
+  .prefault({});
 
 export const policySchema = z.strictObject({
   version: z.literal(1).default(1),

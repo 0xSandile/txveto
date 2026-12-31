@@ -1,17 +1,14 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Private reporting
 
-If you discover a security vulnerability in `txveto` — such as a policy bypass, raw transaction decoding flaw, EIP-7702 detection gap, or JSON-RPC batch bypass — please report it via a [private security advisory](https://github.com/0xSandile/txveto/security/advisories/new) instead of opening a public issue.
+Use a [private security advisory](https://github.com/0xSandile/txveto/security/advisories/new) for suspected policy or simulation defects with security impact. Include expected and observed verdicts, versions, backend and a minimal synthetic fixture. Never include credentials, signed payloads, private keys or live provider URLs.
 
-Please include:
+## Trust boundaries
 
-- A minimal reproduction (transaction payload, simulation fixture, or policy YAML)
-- Expected verdict (`BLOCK` / `WARN`) vs. actual verdict
-- Node.js and `txveto` versions
-
-## Scope & Security Model
-
-- `txveto` defaults to **fail-closed** (`failOpen: false`, `allowPartialSimulation: false`). Simulation errors, insufficient backend coverage for active trace/diff rules, malformed raw transactions, and unknown policy YAML keys produce errors or `BLOCK` verdicts.
-- The local RPC proxy binds to `127.0.0.1` by default, requires `Content-Type: application/json` (returning HTTP `415` otherwise to mitigate browser CSRF), enforces a request body size limit (HTTP `413`), rejects multi-write JSON-RPC batches fail-closed, and should not be exposed directly to untrusted public networks.
-- Simulation results depend on the fidelity of the configured upstream RPC or local `anvil` fork. For high-value transactions, verify against a trusted archive/full node supporting `debug_traceCall`.
+- Simulation describes execution on a particular node and snapshot. State, block conditions, transaction ordering and wallet behavior can change before inclusion. Trust the selected chain, RPC provider and any custom adapter. A block number alone cannot guarantee stability through a reorganization.
+- The policy defaults to blocking operational failures and missing required evidence. Review explicit partial coverage, fail-open settings, severity overrides and warning enforcement. Invalid transactions, detected chain mismatches and unsupported wallet groups are rejected regardless of fail-open settings.
+- A transport sees locally signed transactions at submission. Use the library to evaluate a fully prepared transaction before signing when that is required. The guard applies only to traffic routed through it and the methods it recognizes.
+- Keep the HTTP proxy local. It binds to loopback by default, checks JSON content type, limits request size, and rejects multiple submissions in a JSON-RPC batch. It does not authenticate clients. Only expose the upstream RPC methods needed by trusted callers.
+- Treat CLI JSON, report callbacks and simulation traces as sensitive. They include transaction inputs and may contain authorizations. The built-in adapters omit raw provider exceptions from diagnostics. Upstream JSON-RPC replies, custom adapters, host process arguments and third-party logs remain separate trust boundaries. Use a local authenticated relay if the upstream URL itself contains credentials.
+- A timeout ends inspection or waiting for an upstream reply. Once submission has started, check transaction status before retrying. Cancellation cannot undo a broadcast.

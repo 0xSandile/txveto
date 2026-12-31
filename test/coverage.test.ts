@@ -1,0 +1,332 @@
+import { createPublicClient, custom, encodeAbiParameters, padHex, parseEther, toHex } from "viem";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createSimulator,
+  extractEffects,
+  formatReport,
+  parsePolicyObject,
+  type SimulationResult,
+  type Simulator,
+  serializeReportJson,
+  TRANSFER_TOPIC,
+  type TxInput,
+  vetoTransaction,
+} from "../src/index.js";
+import { inspectRpcWriteMethod, txInputFromRpcObject } from "../src/viem/index.js";
+
+const from = "0x1111111111111111111111111111111111111111";
+const to = "0x2222222222222222222222222222222222222222";
+const token = "0x3333333333333333333333333333333333333333";
+const tx: TxInput = { from, to };
+const complete = (input: TxInput = tx): SimulationResult => ({
+  ok: true,
+  backend: "custom",
+  chainId: 1,
+  blockNumber: 1n,
+  capabilities: { callTrace: true, stateDiffs: true },
+  callTrace: { type: "CALL", from: input.from, to: input.to ?? undefined, value: input.value },
+  logs: [],
+  stateDiffs: [],
+  gasUsed: 21000n,
+});
+function run(input: TxInput, result: SimulationResult, policy = parsePolicyObject({})) {
+  return vetoTransaction({
+    tx: input,
+    policy,
+    simulator: { name: "custom", simulate: async () => result },
+  });
+}
+
+describe("coverage and financial reporting", () => {
+  it("distinguishes unknown, partial and complete empty evidence", async () => {
+    const unknown = { ...complete(), capabilities: undefined };
+    const blocked = await run(tx, unknown);
+    expect(blocked.decision).toBe("BLOCK");
+    expect(blocked.coverage).toBe("partial");
+    expect(blocked.checks).toContainEqual({
+      rule: "proxy-upgrade",
+      status: "incomplete",
+      missing: ["stateDiffs"],
+    });
+    expect((await run(tx, { ...complete(), callTrace: undefined })).decision).toBe("BLOCK");
+    const partial = await run(
+      tx,
+      unknown,
+      parsePolicyObject({ rules: { allowPartialSimulation: true } }),
+    );
+    expect(partial.decision).toBe("ALLOW");
+    expect(formatReport(partial)).toContain("incomplete");
+    expect(formatReport(partial)).not.toContain("all policy rules passed");
+    const full = await run(tx, complete());
+    expect(full.coverage).toBe("complete");
+    expect(full.checks.every((c) => c.status === "passed")).toBe(true);
+  });
+  it("requires a real gas ceiling, even when estimated consumption is available", async () => {
+    const policy = parsePolicyObject({
+      rules: { allowPartialSimulation: true, maxGasFeeEth: "0.000000000000021" },
+    });
+    for (const fees of [{ gas: 21000n }, { gasPrice: 1n }, {}]) {
+      const report = await run({ ...tx, ...fees }, complete(), policy);
+      expect(report.decision).toBe("BLOCK");
+      expect(report.coverage).toBe("partial");
+      expect(
+        report.checks.find((c) => c.rule === "max-gas-fee-eth")?.missing?.length,
+      ).toBeGreaterThan(0);
+    }
+    for (const fees of [{ gasPrice: 1n }, { maxFeePerGas: 1n, maxPriorityFeePerGas: 1n }]) {
+      const at = await run({ ...tx, ...fees, gas: 21000n }, complete(), policy);
+      expect(at.maxExecutionFeeWei).toBe(21000n);
+      expect(at.decision).toBe("ALLOW");
+      expect((await run({ ...tx, ...fees, gas: 21001n }, complete(), policy)).decision).toBe(
+        "BLOCK",
+      );
+    }
+  });
+  it("normalizes custom failures, keeps callbacks and diagnostics free of provider details", async () => {
+    const marker = "private-provider-marker";
+    for (const throws of [true, false]) {
+      const onReport = vi.fn();
+      const report = await inspectRpcWriteMethod("eth_sendTransaction", [tx], {
+        policy: "strict-agent",
+        onReport,
+        simulator: {
+          name: "custom",
+          async simulate() {
+            if (throws) throw new Error(marker);
+            return { ...complete(), ok: false, error: marker };
+          },
+        },
+      });
+      expect(onReport).toHaveBeenCalledExactlyOnceWith(report);
+      expect(report?.decision).toBe("BLOCK");
+      expect(
+        JSON.stringify(report, (_, v) => (typeof v === "bigint" ? String(v) : v)),
+      ).not.toContain(marker);
+    }
+  });
+  it("keeps requested authorization evidence without inventing a sponsor or a transfer", () => {
+    const request = {
+      ...tx,
+      value: 5n,
+      authorizationList: [{ chainId: 1, address: token, nonce: 1 }],
+    } as const;
+    for (const result of [
+      { ...complete(), ok: false },
+      { ...complete(), revertReason: "revert", callTrace: undefined },
+    ]) {
+      const effects = extractEffects(request, result);
+      expect(effects.nativeTransfers).toEqual([]);
+      expect(effects.eip7702Delegations).toEqual([
+        { account: null, delegate: token, source: "authorizationList", attribution: "unknown" },
+      ]);
+    }
+  });
+  it("keeps the opcode in both the policy finding and human output", async () => {
+    const r = await run(tx, {
+      ...complete(),
+      callTrace: { type: "CALL", from, to, calls: [{ type: "CALLCODE", from: to, to: token }] },
+    });
+    expect(formatReport(r)).toContain("CALLCODE:");
+    expect(r.findings[0]?.message).toContain("CALLCODE");
+  });
+});
+
+function simulatorFor(
+  handler: (method: string, params: unknown[]) => unknown,
+  backend: "debug_traceCall" | "eth_simulateV1" | "auto" = "debug_traceCall",
+) {
+  const client = createPublicClient({
+    transport: custom(
+      {
+        async request({ method, params }) {
+          return method === "eth_chainId" ? "0x1" : handler(method, params as unknown[]);
+        },
+      },
+      { retryCount: 0 },
+    ),
+  });
+  return createSimulator({ rpcUrl: "http://unused.invalid", client, backend });
+}
+describe("RPC evidence", () => {
+  it("preserves typed context and interleaves parent and child logs by position", async () => {
+    const log = (data: string, position: string) => ({ address: to, topics: [], data, position });
+    const accessList = [{ address: to, storageKeys: [] }] as const;
+    const calls: unknown[] = [];
+    const simulator = simulatorFor((method, params) => {
+      if (method === "eth_blockNumber") return "0x10";
+      calls.push(params[0]);
+      return (params[2] as { tracer: string }).tracer === "prestateTracer"
+        ? { pre: {}, post: {} }
+        : {
+            type: "CALL",
+            from,
+            to,
+            logs: [log("0x01", "0x0"), log("0x03", "0x1")],
+            calls: [{ type: "CALL", from: to, to: token, logs: [log("0x02", "0x0")] }],
+          };
+    });
+    const input = txInputFromRpcObject({
+      from,
+      to,
+      type: "0x2",
+      chainId: "0x1",
+      nonce: "0x8",
+      maxFeePerGas: "0x4",
+      maxPriorityFeePerGas: "0x1",
+      accessList,
+    });
+    if (!input) throw new Error("Unexpected invalid request");
+    const result = await simulator.simulate(input);
+    expect(result.logs.map((l) => l.data)).toEqual(["0x01", "0x02", "0x03"]);
+    expect(calls).toHaveLength(2);
+    for (const call of calls)
+      expect(call).toEqual({
+        from,
+        to,
+        type: "0x2",
+        chainId: "0x1",
+        nonce: "0x8",
+        maxFeePerGas: "0x4",
+        maxPriorityFeePerGas: "0x1",
+        accessList,
+      });
+  });
+  it("stops on chain mismatch, mixed fees and blob requests", async () => {
+    const handler = vi.fn();
+    const simulator = simulatorFor(handler);
+    const report = await vetoTransaction({
+      tx: { ...tx, chainId: 2 },
+      policy: parsePolicyObject({ failOpen: true }),
+      simulator,
+    });
+    expect(report.decision).toBe("BLOCK");
+    expect(report.simulation.failure).toBe("chain-mismatch");
+    expect(
+      txInputFromRpcObject({ from, to, gasPrice: "0x1", maxFeePerGas: "0x1" }),
+    ).toBeUndefined();
+    expect(txInputFromRpcObject({ from, to, type: "0x3" })).toBeUndefined();
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("does not retry against latest if the snapshot cannot be pinned", async () => {
+    const methods: string[] = [];
+    const result = await simulatorFor((method) => {
+      methods.push(method);
+      throw Error("offline");
+    }, "auto").simulate(tx);
+    expect(result.ok).toBe(false);
+    expect(methods).toEqual(["eth_blockNumber"]);
+  });
+  it("rejects incomplete trace and simulation envelopes", async () => {
+    const debug = simulatorFor((method) =>
+      method === "eth_blockNumber" ? "0x1" : { pre: {}, post: {} },
+    );
+    expect((await debug.simulate(tx)).failure).toBe("invalid-response");
+    const partial = simulatorFor(
+      () => [{ number: "0x1", calls: [{ gasUsed: "0x1", logs: [] }] }],
+      "eth_simulateV1",
+    );
+    expect((await partial.simulate(tx)).failure).toBe("invalid-response");
+  });
+  it("keeps method and status without logging request data", async () => {
+    const simulator = simulatorFor(() => {
+      throw Object.assign(Error("URL: https://example.org/private-marker"), { status: 401 });
+    });
+    const r = await vetoTransaction({ tx, simulator, policy: "strict-agent" });
+    expect(serializeReportJson(r)).not.toContain("private-marker");
+    expect(formatReport(r)).toContain("HTTP 401");
+  });
+});
+
+describe("wallet groups", () => {
+  const item = { to, value: toHex(parseEther("0.06")) };
+  const params = [{ from, chainId: "0x1", calls: [item, item] }];
+  const simulate = vi.fn(async () => complete());
+  const inspect = (simulateCalls?: Simulator["simulateCalls"]) =>
+    inspectRpcWriteMethod("wallet_sendCalls", params, {
+      policy: parsePolicyObject({ rules: { maxEthOut: "0.1", maxTokenOut: { [token]: "5" } } }),
+      simulator: { name: "custom", simulate, ...(simulateCalls ? { simulateCalls } : {}) },
+    });
+  it("refuses independent or inconsistent evidence", async () => {
+    for (const report of [
+      await inspect(),
+      await inspect(async () => [complete()]),
+      await inspect(async (calls) =>
+        calls.map((call, i) => ({ ...complete(call), blockNumber: BigInt(i + 1) })),
+      ),
+      await inspect(async (calls) =>
+        calls.map((call, i) => ({ ...complete(call), chainId: i + 1 })),
+      ),
+    ]) {
+      expect(report?.decision).toBe("BLOCK");
+      expect(report?.findings[0]?.rule).toBe("insufficient-simulation-coverage");
+    }
+    expect(simulate).not.toHaveBeenCalled();
+  });
+  it("keeps warnings and blocks for dependent calls in one report", async () => {
+    const onReport = vi.fn();
+    const report = await inspectRpcWriteMethod(
+      "wallet_sendCalls",
+      [
+        {
+          from,
+          chainId: "0x1",
+          calls: [
+            { to, data: "0x01" },
+            { to: token, data: "0x02" },
+          ],
+        },
+      ],
+      {
+        policy: "strict-agent",
+        onReport,
+        simulator: {
+          name: "custom",
+          simulate,
+          async simulateCalls(calls) {
+            let initialized = false;
+            return calls.map((call) => {
+              if (call.data === "0x01") {
+                initialized = true;
+                return {
+                  ...complete(call),
+                  callTrace: {
+                    type: "CALL",
+                    from,
+                    to,
+                    input: call.data,
+                    calls: [{ type: "DELEGATECALL", from: to, to: token }],
+                  },
+                };
+              }
+              return {
+                ...complete(call),
+                revertReason: initialized ? "already initialized" : undefined,
+              };
+            });
+          },
+        },
+      },
+    );
+    expect(report?.children?.map((child) => child.decision)).toEqual(["WARN", "BLOCK"]);
+    expect(report?.decision).toBe("BLOCK");
+    expect(report?.findings.map((f) => f.details?.callIndex)).toEqual([0, 1]);
+    expect(onReport).toHaveBeenCalledExactlyOnceWith(report);
+  });
+  it("applies both limits to the entire ordered execution and retains child results", async () => {
+    const report = await inspect(async (calls) =>
+      calls.map((call) => ({
+        ...complete(call),
+        logs: [
+          {
+            address: token,
+            topics: [TRANSFER_TOPIC, padHex(from, { size: 32 }), padHex(to, { size: 32 })],
+            data: encodeAbiParameters([{ type: "uint256" }], [3n]),
+          },
+        ],
+      })),
+    );
+    expect(report?.children?.map((child) => child.decision)).toEqual(["ALLOW", "ALLOW"]);
+    expect(report?.decision).toBe("BLOCK");
+    expect(report?.findings.map((f) => f.rule)).toEqual(["max-eth-out", "max-token-out"]);
+  });
+});

@@ -95,7 +95,7 @@ export function renderPresetYaml(name: PresetName): string {
     "  # Optional smart-account / multisig addresses to monitor for maxEthOut & maxTokenOut (defaults to [tx.from]):",
     "  # watchedAccounts:",
     '  #   - "0x..."',
-    "  # Optional cap on maximum gas fee (gas * (maxFeePerGas ?? gasPrice)) in ETH:",
+    "  # Maximum execution fee in ETH. Requires gas and maxFeePerGas or gasPrice:",
     '  # maxGasFeeEth: "0.05"',
     "  # Optional allow/deny lists (addresses are compared case-insensitively).",
     "  # WARNING: An explicit empty allowlist ([]) DENIES ALL entries; omit the key to leave unrestricted.",

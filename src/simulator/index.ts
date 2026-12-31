@@ -2,7 +2,8 @@ import type { PublicClient } from "viem";
 import type { SimulationBackend, SimulationResult, Simulator, TxInput } from "../types.js";
 import { type AnvilSimulatorOptions, createAnvilForkSimulator } from "./anvil.js";
 import { createDebugTraceSimulator } from "./debug-trace.js";
-import { createEthSimulateSimulator, isMethodUnsupportedError } from "./eth-simulate.js";
+import { createEthSimulateSimulator } from "./eth-simulate.js";
+import { isMethodUnsupportedError } from "./rpc.js";
 
 export type SimulatorBackendOption = "auto" | "eth_simulateV1" | "debug_traceCall" | "anvil";
 
@@ -35,15 +36,23 @@ export function createSimulator(options: CreateSimulatorOptions): Simulator {
     get name(): SimulationBackend {
       return activeBackend;
     },
-    async simulate(tx: TxInput): Promise<SimulationResult> {
-      const first = await debugSim.simulate(tx);
-      if (!first.ok && first.error && isMethodUnsupportedError(first.error)) {
-        const fallback = await ethSim.simulate(tx);
+    async simulate(tx: TxInput, signal?: AbortSignal): Promise<SimulationResult> {
+      const first = await debugSim.simulate(tx, signal);
+      if (
+        !first.ok &&
+        first.failure === "unsupported-method" &&
+        first.failedMethod === "debug_traceCall"
+      ) {
+        const fallback = await ethSim.simulate(tx, signal);
         activeBackend = fallback.backend;
-        return fallback;
+        return {
+          ...fallback,
+          attempts: [first.backend, fallback.backend],
+          fallbackReason: "debug_traceCall unsupported",
+        };
       }
       activeBackend = first.backend;
-      return first;
+      return { ...first, attempts: [first.backend] };
     },
   };
 }

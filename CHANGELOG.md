@@ -2,6 +2,26 @@
 
 All notable changes to `txveto` will be documented in this file.
 
+## [0.2.0](https://github.com/0xSandile/txveto/compare/v0.1.0...v0.2.0) - 2026-12-31
+
+### Migration
+
+- Requires viem `>=2.24.0 <3`. Policy YAML stays at version 1. JSON reports use schema version 2 with policy, evidence, fee and per-rule status fields. Unknown delegation authorities now have a null account.
+- Custom simulators must declare trace and state coverage for dependent rules. Multi-call wallet groups require an ordered, shared-state `simulateCalls` adapter. The built-in backends reject unsupported groups.
+- Missing gas limits or fee rates now trigger a finding when a maximum fee is configured. Conflicting fee fields, unsupported blob contexts and chain mismatches are rejected.
+- Proxy veto responses contain a summary. Use a private report callback for complete transaction details. The proxy timeout covers the full request.
+
+### Fixed
+
+- Preserve transaction type, nonce, access list and fee context in simulation. Validate chain identity, tracer evidence, simulation status and pinned block selection.
+- Avoid phantom transfers on reverts and failures. Preserve nested log positions and distinguish CALLCODE from DELEGATECALL. Track requested and observed EIP-7702 authority provenance.
+- Normalize simulator failures, remove provider exceptions and URLs from generated diagnostics, propagate cancellation and bound concurrent Anvil forks.
+
+### Added
+
+- Wallet group accounting with indexed child reports, CLI fee and chain flags, full address display, transaction and Safe examples, migration and troubleshooting guidance.
+- Local Anvil parity tests and installed-tarball checks for both viem versions across all four supported signed transaction types.
+
 ## 0.1.0 - 2026-12-31
 
 ### Added

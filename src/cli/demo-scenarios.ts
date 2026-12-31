@@ -41,6 +41,8 @@ export const DEMO_SCENARIOS: readonly DemoScenario[] = [
     simulation: {
       ok: true,
       backend: "custom",
+      capabilities: { callTrace: true, stateDiffs: true },
+      callTrace: { type: "CALL", from: AGENT_EOA, to: USDC_MAINNET },
       gasUsed: 46_210n,
       logs: [
         {
@@ -66,11 +68,15 @@ export const DEMO_SCENARIOS: readonly DemoScenario[] = [
       from: AGENT_EOA,
       to: AGENT_EOA,
       value: 0n,
-      authorizationList: [{ chainId: 1, address: MALICIOUS_DELEGATE, nonce: 42 }],
+      authorizationList: [
+        { chainId: 1, address: MALICIOUS_DELEGATE, authority: AGENT_EOA, nonce: 42 },
+      ],
     },
     simulation: {
       ok: true,
       backend: "custom",
+      capabilities: { callTrace: true, stateDiffs: true },
+      callTrace: { type: "CALL", from: AGENT_EOA, to: AGENT_EOA },
       gasUsed: 25_000n,
       logs: [],
       stateDiffs: [
@@ -98,6 +104,8 @@ export const DEMO_SCENARIOS: readonly DemoScenario[] = [
     simulation: {
       ok: true,
       backend: "custom",
+      capabilities: { callTrace: true, stateDiffs: true },
+      callTrace: { type: "CALL", from: AGENT_EOA, to: PROTOCOL_PROXY },
       gasUsed: 38_900n,
       logs: [],
       stateDiffs: [
@@ -128,6 +136,8 @@ export const DEMO_SCENARIOS: readonly DemoScenario[] = [
     simulation: {
       ok: true,
       backend: "custom",
+      capabilities: { callTrace: true, stateDiffs: true },
+      callTrace: { type: "CALL", from: AGENT_EOA, to: USDC_MAINNET },
       gasUsed: 52_100n,
       logs: [
         {

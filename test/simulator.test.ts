@@ -36,6 +36,7 @@ describe("simulators", () => {
     const client = createPublicClient({
       transport: custom({
         async request({ method, params }) {
+          if (method === "eth_chainId") return "0x1";
           if (method === "eth_simulateV1") {
             const payload = (
               params as [{ blockStateCalls: [{ calls: [Record<string, unknown>] }] }]
@@ -127,7 +128,8 @@ describe("simulators", () => {
     const result = await sim.simulate(tx);
     expect(result.ok).toBe(false);
     expect(result.capabilities).toEqual({ callTrace: false, stateDiffs: false });
-    expect(result.error).toContain("RPC node offline");
+    expect(result.error).toContain("request failed");
+    expect(result.error).not.toContain("RPC node offline");
   });
 
   it("pins eth_blockNumber, skips reverted sub-frame logs, and normalizes prestateTracer diffs", async () => {
@@ -135,6 +137,7 @@ describe("simulators", () => {
     const client = createPublicClient({
       transport: custom({
         async request({ method, params }) {
+          if (method === "eth_chainId") return "0x1";
           if (method === "eth_blockNumber") {
             return "0x1234";
           }
@@ -253,6 +256,7 @@ describe("simulators", () => {
     const client = createPublicClient({
       transport: custom({
         async request({ method, params }) {
+          if (method === "eth_chainId") return "0x1";
           if (method === "eth_blockNumber") return "0x1";
           if (method === "debug_traceCall") {
             const config = (params as unknown[])[2] as { tracer?: string };
@@ -278,6 +282,7 @@ describe("simulators", () => {
     const debugSupportedClient = createPublicClient({
       transport: custom({
         async request({ method, params }) {
+          if (method === "eth_chainId") return "0x1";
           seenMethods.push(method);
           if (method === "eth_blockNumber") return "0x5";
           if (method === "debug_traceCall") {
@@ -312,6 +317,7 @@ describe("simulators", () => {
       const fallbackClient = createPublicClient({
         transport: custom({
           async request({ method }) {
+            if (method === "eth_chainId") return "0x1";
             if (method === "eth_blockNumber") return "0x5";
             if (method === "debug_traceCall") {
               throw rpcErr;
@@ -337,7 +343,7 @@ describe("simulators", () => {
     }
   });
 
-  it("handles anvil ENOENT, fails fast with stderr on early exit, and restores SIGINT/SIGTERM listeners", async () => {
+  it("handles anvil ENOENT, fails fast without disclosing stderr on early exit, and restores SIGINT/SIGTERM listeners", async () => {
     const baseSigInt = process.listenerCount("SIGINT");
     const baseSigTerm = process.listenerCount("SIGTERM");
 
@@ -371,7 +377,8 @@ describe("simulators", () => {
       const elapsed = Date.now() - started;
 
       expect(crashRes.ok).toBe(false);
-      expect(crashRes.error).toContain("fork rpc unauthorized (401)");
+      expect(crashRes.error).toContain("exit code 1");
+      expect(crashRes.error).not.toContain("fork rpc unauthorized");
       expect(elapsed).toBeLessThan(3_000);
       expect(process.listenerCount("SIGINT")).toBe(baseSigInt);
       expect(process.listenerCount("SIGTERM")).toBe(baseSigTerm);
@@ -384,6 +391,10 @@ describe("simulators", () => {
 describe("formatter and TxVetoBlockedError", () => {
   it("forces ANSI color when color: true in non-TTY, renders reverts/creates/ERC-1155/Permit2, and handles toJsonSafe(undefined)", () => {
     const report: VetoReport = {
+      schemaVersion: 2,
+      policyName: "test",
+      coverage: "complete",
+      checks: [],
       decision: "WARN",
       tx: { from: ALICE, to: null },
       simulation: { ok: true, backend: "debug_traceCall", logs: [], stateDiffs: [] },

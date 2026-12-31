@@ -1,9 +1,11 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import type { SimulationCapabilities, SimulationResult, Simulator, TxInput } from "../types.js";
 import { createDebugTraceSimulator } from "./debug-trace.js";
-import { formatErrorMessage } from "./eth-simulate.js";
+
+class AnvilError extends Error {}
 
 export type AnvilSimulatorOptions = {
+  maxConcurrentForks?: number | undefined;
   startupTimeoutMs?: number | undefined;
   anvilBinary?: string | undefined;
 };
@@ -13,7 +15,6 @@ const ANVIL_CAPABILITIES: SimulationCapabilities = {
   stateDiffs: true,
 };
 
-const MAX_STDERR_BYTES = 8_192;
 const LISTENING_REGEX = /Listening on (?:https?:\/\/)?([^\s:]+):(\d+)/i;
 
 const activeAnvilChildren = new Set<ChildProcess>();
@@ -83,21 +84,12 @@ function trackChild(child: ChildProcess): void {
   });
 }
 
-function formatExitError(
-  code: number | null,
-  signal: NodeJS.Signals | null,
-  stderr: string,
-): Error {
-  const detail = stderr.trim();
+function formatExitError(code: number | null, signal: NodeJS.Signals | null): Error {
   const reason = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
-  return new Error(`anvil exited before becoming ready (${reason})${detail ? `: ${detail}` : ""}`);
+  return new AnvilError(`anvil exited before becoming ready (${reason})`);
 }
 
-function waitForListeningUrl(
-  child: ChildProcess,
-  timeoutMs: number,
-  getStderr: () => string,
-): Promise<string> {
+function waitForListeningUrl(child: ChildProcess, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let stdoutBuf = "";
     let settled = false;
@@ -107,13 +99,14 @@ function waitForListeningUrl(
       settled = true;
       clearTimeout(timer);
       child.stdout?.off("data", onStdout);
+      child.stdout?.resume();
       child.off("exit", onExit);
       child.off("error", onError);
       fn();
     };
 
     const onStdout = (chunk: Buffer) => {
-      stdoutBuf += chunk.toString("utf8");
+      stdoutBuf = (stdoutBuf + chunk.toString("utf8")).slice(-8192);
       const match = LISTENING_REGEX.exec(stdoutBuf);
       if (match?.[2]) {
         const host = match[1] === "0.0.0.0" || !match[1] ? "127.0.0.1" : match[1];
@@ -123,7 +116,7 @@ function waitForListeningUrl(
     };
 
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      finish(() => reject(formatExitError(code, signal, getStderr())));
+      finish(() => reject(formatExitError(code, signal)));
     };
 
     const onError = (err: Error) => {
@@ -131,19 +124,14 @@ function waitForListeningUrl(
     };
 
     const timer = setTimeout(() => {
-      const detail = getStderr().trim();
       finish(() =>
-        reject(
-          new Error(
-            `Timed out waiting for anvil to bind a port after ${timeoutMs}ms${detail ? `: ${detail}` : ""}`,
-          ),
-        ),
+        reject(new AnvilError(`Timed out waiting for anvil to bind a port after ${timeoutMs}ms`)),
       );
     }, timeoutMs);
     timer.unref();
 
     if (child.exitCode !== null || child.signalCode !== null) {
-      finish(() => reject(formatExitError(child.exitCode, child.signalCode, getStderr())));
+      finish(() => reject(formatExitError(child.exitCode, child.signalCode)));
       return;
     }
 
@@ -153,17 +141,12 @@ function waitForListeningUrl(
   });
 }
 
-async function waitForAnvil(
-  url: string,
-  timeoutMs: number,
-  child: ChildProcess,
-  getStderr: () => string,
-): Promise<void> {
+async function waitForAnvil(url: string, timeoutMs: number, child: ChildProcess): Promise<void> {
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw formatExitError(child.exitCode, child.signalCode, getStderr());
+      throw formatExitError(child.exitCode, child.signalCode);
     }
 
     const remaining = Math.max(1, deadline - Date.now());
@@ -176,7 +159,7 @@ async function waitForAnvil(
       });
       if (res.ok) {
         const body = (await res.json()) as { result?: unknown } | undefined;
-        if (typeof body?.result === "string" && body.result.startsWith("0x")) {
+        if (typeof body?.result === "string" && /^0x[0-9a-f]+$/i.test(body.result)) {
           return;
         }
       }
@@ -185,7 +168,7 @@ async function waitForAnvil(
     }
 
     if (child.exitCode !== null || child.signalCode !== null) {
-      throw formatExitError(child.exitCode, child.signalCode, getStderr());
+      throw formatExitError(child.exitCode, child.signalCode);
     }
 
     const sleepMs = Math.min(100, Math.max(0, deadline - Date.now()));
@@ -205,10 +188,7 @@ async function waitForAnvil(
     }
   }
 
-  const detail = getStderr().trim();
-  throw new Error(
-    `Timed out waiting for anvil fork at ${url} after ${timeoutMs}ms${detail ? `: ${detail}` : ""}`,
-  );
+  throw new AnvilError(`Timed out waiting for anvil fork at ${url} after ${timeoutMs}ms`);
 }
 
 function stopAnvil(child: ChildProcess): Promise<void> {
@@ -249,29 +229,46 @@ export function createAnvilForkSimulator(
   rpcUrl: string,
   options: AnvilSimulatorOptions = {},
 ): Simulator {
+  const limit = options.maxConcurrentForks ?? 2;
+  if (!Number.isSafeInteger(limit) || limit < 1)
+    throw new Error("Invalid maximum concurrent forks");
+  let inFlight = 0;
   const startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
+  if (
+    !Number.isSafeInteger(startupTimeoutMs) ||
+    startupTimeoutMs <= 0 ||
+    startupTimeoutMs > 2147483647
+  )
+    throw new RangeError("Invalid Anvil startup timeout");
   const anvilBinary = options.anvilBinary ?? "anvil";
 
   return {
     name: "anvil",
-    async simulate(tx: TxInput): Promise<SimulationResult> {
+    async simulate(tx: TxInput, signal?: AbortSignal): Promise<SimulationResult> {
+      if (inFlight >= limit)
+        return {
+          ok: false,
+          backend: "anvil",
+          error: "Anvil fork concurrency limit reached",
+          logs: [],
+          stateDiffs: [],
+        };
+      inFlight++;
       let child: ChildProcess | undefined;
+      const cancel = () => child?.kill("SIGKILL");
+      signal?.addEventListener("abort", cancel, { once: true });
       try {
+        signal?.throwIfAborted();
         const startedAt = Date.now();
-        let stderrBuf = "";
-        const getStderr = () => stderrBuf;
-
         const spawnError = await new Promise<Error | undefined>((resolve) => {
-          const proc = spawn(anvilBinary, ["--fork-url", rpcUrl, "--port", "0"], {
-            stdio: ["ignore", "pipe", "pipe"],
-          });
+          const proc = spawn(
+            anvilBinary,
+            ["--fork-url", rpcUrl, "--host", "127.0.0.1", "--port", "0", "--color", "never"],
+            {
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
           child = proc;
-
-          proc.stderr?.on("data", (chunk: Buffer) => {
-            if (stderrBuf.length < MAX_STDERR_BYTES) {
-              stderrBuf += chunk.toString("utf8").slice(0, MAX_STDERR_BYTES - stderrBuf.length);
-            }
-          });
 
           let settled = false;
           proc.once("error", (err) => {
@@ -294,7 +291,7 @@ export function createAnvilForkSimulator(
           const message =
             code === "ENOENT"
               ? "anvil not found on PATH; install Foundry (https://getfoundry.sh) or use --backend debug_traceCall"
-              : formatErrorMessage(spawnError ?? new Error("Failed to spawn anvil"));
+              : "Failed to spawn anvil";
           return {
             ok: false,
             backend: "anvil",
@@ -305,25 +302,25 @@ export function createAnvilForkSimulator(
           };
         }
 
-        const anvilUrl = await waitForListeningUrl(child, startupTimeoutMs, getStderr);
+        const anvilUrl = await waitForListeningUrl(child, startupTimeoutMs);
         const remainingMs = Math.max(250, startupTimeoutMs - (Date.now() - startedAt));
-        await waitForAnvil(anvilUrl, remainingMs, child, getStderr);
+        await waitForAnvil(anvilUrl, remainingMs, child);
 
         const sim = createDebugTraceSimulator(anvilUrl, "anvil");
-        return await sim.simulate(tx);
+        return await sim.simulate(tx, signal);
       } catch (err) {
         return {
           ok: false,
           backend: "anvil",
           capabilities: ANVIL_CAPABILITIES,
-          error: formatErrorMessage(err),
+          error: err instanceof AnvilError ? err.message : "Anvil fork unavailable",
           logs: [],
           stateDiffs: [],
         };
       } finally {
-        if (child) {
-          await stopAnvil(child);
-        }
+        signal?.removeEventListener("abort", cancel);
+        if (child?.pid) await stopAnvil(child);
+        inFlight--;
       }
     },
   };

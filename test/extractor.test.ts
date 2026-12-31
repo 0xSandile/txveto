@@ -407,7 +407,7 @@ describe("extractEffects", () => {
     );
 
     expect(effects.eip7702Delegations).toEqual([
-      { account: ALICE, delegate: DELEGATE, source: "stateDiff" },
+      { account: ALICE, delegate: DELEGATE, source: "stateDiff", attribution: "observed" },
     ]);
   });
 
@@ -422,7 +422,7 @@ describe("extractEffects", () => {
     );
 
     expect(effects.eip7702Delegations).toEqual([
-      { account: ALICE, delegate: DELEGATE, source: "authorizationList" },
+      { account: ALICE, delegate: DELEGATE, source: "authorizationList", attribution: "supplied" },
     ]);
   });
 
@@ -488,8 +488,8 @@ describe("extractEffects", () => {
       { from: ALICE, to: null, value: 250n },
     ]);
     expect(effects.delegateCalls).toEqual([
-      { caller: TOKEN, target: DELEGATE },
-      { caller: TOKEN, target: SPENDER },
+      { opcode: "DELEGATECALL", caller: TOKEN, target: DELEGATE },
+      { opcode: "CALLCODE", caller: TOKEN, target: SPENDER },
     ]);
     expect(effects.selfDestructs).toEqual([{ contract: TOKEN, beneficiary: BOB }]);
   });

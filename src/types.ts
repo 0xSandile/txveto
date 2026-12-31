@@ -10,6 +10,7 @@ export type AuthorizationItem = {
   s?: Hex | undefined;
   yParity?: number | undefined;
   authority?: Address | undefined;
+  authoritySource?: "recovered" | "supplied" | undefined;
 };
 
 export type TxInput = {
@@ -17,6 +18,9 @@ export type TxInput = {
   to?: Address | null | undefined;
   data?: Hex | undefined;
   value?: bigint | undefined;
+  nonce?: bigint | undefined;
+  accessList?: readonly { address: Address; storageKeys: readonly Hex[] }[] | undefined;
+  type?: "legacy" | "eip2930" | "eip1559" | "eip7702" | undefined;
   gas?: bigint | undefined;
   gasPrice?: bigint | undefined;
   maxFeePerGas?: bigint | undefined;
@@ -68,6 +72,18 @@ export type SimulationResult = {
   ok: boolean;
   backend: SimulationBackend;
   capabilities?: SimulationCapabilities | undefined;
+  chainId?: number | undefined;
+  attempts?: readonly SimulationBackend[] | undefined;
+  failedMethod?: string | undefined;
+  fallbackReason?: string | undefined;
+  failure?:
+    | "unsupported-method"
+    | "invalid-response"
+    | "invalid-transaction"
+    | "chain-mismatch"
+    | "rpc"
+    | "cancelled"
+    | undefined;
   blockNumber?: bigint | undefined;
   gasUsed?: bigint | undefined;
   revertReason?: string | undefined;
@@ -129,12 +145,14 @@ export type ProxySlotChangeEffect = {
 };
 
 export type Eip7702DelegationEffect = {
-  account: Address;
+  account: Address | null;
+  attribution: "observed" | "recovered" | "supplied" | "unknown";
   delegate: Address;
   source: "authorizationList" | "stateDiff";
 };
 
 export type DelegateCallEffect = {
+  opcode: "DELEGATECALL" | "CALLCODE";
   caller: Address;
   target: Address;
 };
@@ -170,7 +188,20 @@ export type PolicyFinding = {
   details?: Record<string, unknown> | undefined;
 };
 
+export type RuleCheck = {
+  rule: string;
+  status: "passed" | "incomplete" | "WARN" | "BLOCK";
+  missing?: readonly string[];
+};
+
 export type VetoReport = {
+  schemaVersion: 2;
+  policyName: string;
+  checks: readonly RuleCheck[];
+  coverage: "complete" | "partial" | "failed";
+  maxExecutionFeeWei?: bigint | undefined;
+  calls?: readonly TxInput[] | undefined;
+  children?: readonly VetoReport[] | undefined;
   decision: PolicyAction;
   tx: TxInput;
   simulation: SimulationResult;
@@ -181,5 +212,10 @@ export type VetoReport = {
 
 export interface Simulator {
   readonly name: SimulationBackend;
-  simulate(tx: TxInput): Promise<SimulationResult>;
+  simulate(tx: TxInput, signal?: AbortSignal): Promise<SimulationResult>;
+  /** One execution in wallet order on shared state. Return one result per call, pinned to a common chain and block. */
+  simulateCalls?(
+    calls: readonly TxInput[],
+    signal?: AbortSignal,
+  ): Promise<readonly SimulationResult[]>;
 }

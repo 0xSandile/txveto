@@ -93,6 +93,8 @@ describe("local JSON-RPC proxy", () => {
           return {
             ok: true,
             backend: "custom",
+            capabilities: { callTrace: true, stateDiffs: true },
+            chainId: 1,
             logs: [
               {
                 address: USDC,
@@ -107,7 +109,15 @@ describe("local JSON-RPC proxy", () => {
             stateDiffs: [],
           };
         }
-        return { ok: true, backend: "custom", logs: [], stateDiffs: [] };
+        return {
+          ok: true,
+          backend: "custom",
+          capabilities: { callTrace: true, stateDiffs: true },
+          chainId: 1,
+          callTrace: { type: "CALL", from: tx.from, to: tx.to ?? undefined, value: tx.value },
+          logs: [],
+          stateDiffs: [],
+        };
       },
     };
 
@@ -357,5 +367,98 @@ describe("local JSON-RPC proxy", () => {
     const timeoutJson = (await timeoutRes.json()) as { id: number; error: { message: string } };
     expect(timeoutJson.id).toBe(44);
     expect(timeoutJson.error.message).toContain("Upstream RPC error");
+  });
+});
+
+describe("proxy request lifetime and diagnostics", () => {
+  it.each(["simulation", "callback"])(
+    "applies one deadline through %s and prevents late forwarding",
+    async (stage) => {
+      const upstream = await startMockUpstream();
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let observed: AbortSignal | undefined;
+      const proxy = await startProxyServer({
+        upstreamRpcUrl: upstream.url,
+        port: 0,
+        policy: "strict-agent",
+        upstreamTimeoutMs: 150,
+        simulator: {
+          name: "custom",
+          async simulate(tx, signal) {
+            observed = signal;
+            if (stage === "simulation") await hold;
+            return {
+              ok: true,
+              backend: "custom",
+              capabilities: { callTrace: true, stateDiffs: true },
+              logs: [],
+              stateDiffs: [],
+              callTrace: { type: "CALL", from: tx.from, to: tx.to ?? undefined },
+            };
+          },
+        },
+        onReport: async () => {
+          if (stage === "callback") await hold;
+        },
+      });
+      try {
+        const response = await fetch(proxy.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: 45,
+            jsonrpc: "2.0",
+            method: "eth_sendTransaction",
+            params: [{ from: ALICE, to: USDC }],
+          }),
+        });
+        expect(response.status).toBe(502);
+        expect(await response.json()).toMatchObject({ id: 45, error: { code: -32603 } });
+        expect(observed?.aborted).toBe(true);
+        release();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(upstream.receivedMethods).toEqual([]);
+      } finally {
+        release();
+        await proxy.close();
+        await upstream.close();
+      }
+    },
+  );
+  it("does not echo provider URL or response body in errors", async () => {
+    const marker = "provider-marker";
+    const upstream = await startMockUpstream((_req, res) => {
+      res.writeHead(401, { "content-type": "text/html" });
+      res.end(marker);
+      return true;
+    });
+    const proxy = await startProxyServer({
+      upstreamRpcUrl: `${upstream.url}/${marker}`,
+      policy: "strict-agent",
+      port: 0,
+    });
+    try {
+      for (const method of ["eth_chainId", "eth_sendTransaction"]) {
+        const response = await fetch(proxy.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: 10,
+            jsonrpc: "2.0",
+            method,
+            params: [{ from: ALICE, to: USDC }],
+          }),
+        });
+        const text = await response.text();
+        expect(text).not.toContain(marker);
+        expect(text).toContain("401");
+      }
+    } finally {
+      await proxy.close();
+      await upstream.close();
+    }
   });
 });

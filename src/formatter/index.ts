@@ -2,7 +2,7 @@ import pc from "picocolors";
 import { formatEther } from "viem";
 import type { VetoReport } from "../types.js";
 
-function shortAddr(addr: string): string {
+function abbreviate(addr: string): string {
   if (addr.length <= 12) return addr;
   return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
 }
@@ -24,8 +24,9 @@ export function serializeReportJson(report: VetoReport): string {
 
 export function formatReport(
   report: VetoReport,
-  options: { color?: boolean; title?: string } = {},
+  options: { color?: boolean; title?: string; fullAddresses?: boolean | undefined } = {},
 ): string {
+  const shortAddr = (addr: string) => (options.fullAddresses ? addr : abbreviate(addr));
   const useColor = options.color ?? process.stdout.isTTY ?? false;
   const paint = useColor ? pc.createColors(true) : null;
 
@@ -48,9 +49,17 @@ export function formatReport(
   const header = options.title ? `${badge} ${bold(options.title)}` : `${badge} txveto verdict`;
   lines.push(header);
   lines.push(
-    `  ${dim("from:")} ${shortAddr(report.tx.from)}  ${dim("to:")} ${report.tx.to ? shortAddr(report.tx.to) : "<create>"}  ${dim("backend:")} ${report.simulation.backend}`,
+    `  ${dim("from:")} ${shortAddr(report.tx.from)}  ${dim("to:")} ${report.calls ? "<wallet group>" : report.tx.to ? shortAddr(report.tx.to) : "<create>"}  ${dim("backend:")} ${report.simulation.backend}`,
   );
 
+  lines.push(
+    `  Policy ${report.policyName} · Chain ${report.simulation.chainId ?? "unknown"} · Block ${report.simulation.blockNumber ?? "unknown"} · Coverage ${report.coverage}`,
+  );
+  if (report.simulation.fallbackReason)
+    lines.push(`  Fallback — ${report.simulation.fallbackReason}`);
+  if (report.maxExecutionFeeWei !== undefined)
+    lines.push(`  Maximum execution fee ${formatEther(report.maxExecutionFeeWei)} ETH`);
+  if (report.calls) lines.push(`  Wallet group · ${report.calls.length} calls`);
   const { effects } = report;
   const effectLines: string[] = [];
 
@@ -83,20 +92,20 @@ export function formatReport(
     if (a.standard === "ERC20") {
       const label = a.isUnlimited ? "UNLIMITED" : (a.amount?.toString() ?? "0");
       effectLines.push(
-        `ERC-20 approval: ${label} on ${shortAddr(a.token)} -> spender ${shortAddr(a.spender)}`,
+        `ERC-20 approval: ${label} on ${shortAddr(a.token)} (owner ${shortAddr(a.owner)}) -> spender ${shortAddr(a.spender)}`,
       );
     } else if (a.standard === "PERMIT2") {
       const label = a.isUnlimited ? "UNLIMITED" : (a.amount?.toString() ?? "0");
       effectLines.push(
-        `Permit2 approval: ${label} on ${shortAddr(a.token)} -> spender ${shortAddr(a.spender)}`,
+        `Permit2 approval: ${label} on ${shortAddr(a.token)} (owner ${shortAddr(a.owner)}) -> spender ${shortAddr(a.spender)}`,
       );
     } else if (a.standard === "ERC721") {
       effectLines.push(
-        `ERC-721 approval: #${a.tokenId?.toString() ?? "?"} on ${shortAddr(a.token)} -> ${shortAddr(a.spender)}`,
+        `ERC-721 approval: #${a.tokenId?.toString() ?? "?"} on ${shortAddr(a.token)} (owner ${shortAddr(a.owner)}) -> ${shortAddr(a.spender)}`,
       );
     } else {
       effectLines.push(
-        `ApprovalForAll(${String(a.approved)}) on ${shortAddr(a.token)} -> operator ${shortAddr(a.spender)}`,
+        `ApprovalForAll(${String(a.approved)}) on ${shortAddr(a.token)} (owner ${shortAddr(a.owner)}) -> operator ${shortAddr(a.spender)}`,
       );
     }
   }
@@ -105,11 +114,11 @@ export function formatReport(
   }
   for (const d of effects.eip7702Delegations) {
     effectLines.push(
-      `EIP-7702 delegation: ${shortAddr(d.account)} -> ${shortAddr(d.delegate)} (${d.source})`,
+      `EIP-7702 delegation: ${d.account ? shortAddr(d.account) : "unknown authority"} -> ${shortAddr(d.delegate)} (${d.source}, ${d.attribution})`,
     );
   }
   for (const dc of effects.delegateCalls) {
-    effectLines.push(`DELEGATECALL: ${shortAddr(dc.caller)} -> ${shortAddr(dc.target)}`);
+    effectLines.push(`${dc.opcode}: ${shortAddr(dc.caller)} -> ${shortAddr(dc.target)}`);
   }
   for (const sd of effects.selfDestructs) {
     effectLines.push(
@@ -131,8 +140,13 @@ export function formatReport(
       lines.push(`    [${tag}] ${bold(f.rule)}: ${f.message}`);
     }
   } else {
-    lines.push(`  ${dim("findings:")} none (all policy rules passed)`);
+    lines.push(`  ${dim("findings:")} none`);
   }
 
+  const incomplete = report.checks.filter((c) => c.missing?.length);
+  lines.push(
+    `  Checks · ${report.checks.filter((c) => c.status === "passed").length} passed · ${report.checks.filter((c) => c.status === "WARN").length} warnings · ${report.checks.filter((c) => c.status === "BLOCK").length} blocked · ${incomplete.length} incomplete`,
+  );
+  for (const c of incomplete) lines.push(`    ${c.rule} needs ${c.missing?.join(", ")}`);
   return lines.join("\n");
 }

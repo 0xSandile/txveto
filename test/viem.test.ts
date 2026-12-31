@@ -37,10 +37,13 @@ describe("viem middleware", () => {
     let forwarded = false;
     const simulator: Simulator = {
       name: "custom",
-      async simulate() {
+      async simulate(tx) {
         return {
           ok: true,
           backend: "custom",
+          capabilities: { callTrace: true, stateDiffs: true },
+          chainId: 1,
+          callTrace: { type: "CALL", from: tx.from, to: tx.to ?? undefined, value: tx.value },
           logs: [
             {
               address: USDC,
@@ -84,8 +87,16 @@ describe("viem middleware", () => {
     let forwardedWrite = false;
     const simulator: Simulator = {
       name: "custom",
-      async simulate() {
-        return { ok: true, backend: "custom", logs: [], stateDiffs: [] };
+      async simulate(tx) {
+        return {
+          ok: true,
+          backend: "custom",
+          capabilities: { callTrace: true, stateDiffs: true },
+          chainId: 1,
+          callTrace: { type: "CALL", from: tx.from, to: tx.to ?? undefined, value: tx.value },
+          logs: [],
+          stateDiffs: [],
+        };
       },
     };
 
@@ -130,6 +141,9 @@ describe("viem middleware", () => {
         return {
           ok: true,
           backend: "custom",
+          capabilities: { callTrace: true, stateDiffs: true },
+          chainId: 1,
+          callTrace: { type: "CALL", from: tx.from, to: tx.to ?? undefined, value: tx.value },
           logs: [],
           stateDiffs: [],
         };
@@ -180,8 +194,16 @@ describe("viem middleware", () => {
     let forwarded = false;
     const simulator: Simulator = {
       name: "custom",
-      async simulate() {
-        return { ok: true, backend: "custom", logs: [], stateDiffs: [] };
+      async simulate(tx) {
+        return {
+          ok: true,
+          backend: "custom",
+          capabilities: { callTrace: true, stateDiffs: true },
+          chainId: 1,
+          callTrace: { type: "CALL", from: tx.from, to: tx.to ?? undefined, value: tx.value },
+          logs: [],
+          stateDiffs: [],
+        };
       },
     };
 
@@ -348,6 +370,8 @@ describe("viem middleware", () => {
         return {
           ok: true,
           backend: "custom",
+          capabilities: { callTrace: true, stateDiffs: true },
+          chainId: 1,
           logs: [],
           callTrace: {
             type: "CALL",

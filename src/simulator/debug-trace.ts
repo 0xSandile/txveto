@@ -1,4 +1,6 @@
 import { type PublicClient, padHex } from "viem";
+import { z } from "zod";
+import { ZERO_SLOT } from "../constants.js";
 import type {
   AccountStateDiff,
   Address,
@@ -10,38 +12,45 @@ import type {
   StorageDiff,
   TxInput,
 } from "../types.js";
+import { createClientFromUrlOrClient } from "./eth-simulate.js";
 import {
-  buildRpcCallObject,
-  createClientFromUrlOrClient,
-  formatErrorMessage,
-} from "./eth-simulate.js";
+  address,
+  bytes,
+  callType,
+  hexQuantity,
+  logSchema,
+  prepareCall,
+  rpcFailure,
+  SimulationError,
+} from "./rpc.js";
 
-type RawCallTrace = {
-  type?: string;
-  from?: Address;
-  to?: Address;
-  value?: Hex;
-  input?: Hex;
-  output?: Hex;
-  gasUsed?: Hex;
-  error?: string;
-  revertReason?: string;
-  logs?: readonly { address: Address; topics: readonly Hex[]; data: Hex }[];
-  calls?: readonly RawCallTrace[];
-};
-
-type RawPrestateAccount = {
-  balance?: Hex;
-  code?: Hex;
-  storage?: Readonly<Record<string, Hex>>;
-};
-
-type RawPrestateDiff = {
-  pre?: Readonly<Record<string, RawPrestateAccount>>;
-  post?: Readonly<Record<string, RawPrestateAccount>>;
-};
-
-const ZERO_SLOT: Hex = "0x0000000000000000000000000000000000000000000000000000000000000000";
+const position = z.union([hexQuantity, z.number().int().nonnegative()]).transform(Number);
+const traceSchema = z.object({
+  type: callType,
+  from: address,
+  to: address.optional(),
+  value: hexQuantity.optional(),
+  input: bytes.optional(),
+  output: bytes.optional(),
+  gasUsed: hexQuantity.optional(),
+  error: z.string().min(1).optional(),
+  revertReason: z.string().optional(),
+  logs: z.array(logSchema.extend({ position: position.optional() })).optional(),
+  get calls(): z.ZodOptional<z.ZodArray<typeof traceSchema>> {
+    return z.array(traceSchema).optional();
+  },
+});
+const word = hexQuantity.refine((v) => v.length <= 66);
+const accountSchema = z.object({
+  balance: hexQuantity.optional(),
+  code: bytes.optional(),
+  storage: z.record(word, word).optional(),
+});
+const accountMap = z.record(address, accountSchema);
+const diffSchema = z.object({ pre: accountMap, post: accountMap });
+type RawPrestateAccount = z.infer<typeof accountSchema>;
+type RawPrestateDiff = z.infer<typeof diffSchema>;
+type RawCallTrace = z.infer<typeof traceSchema>;
 
 const DEBUG_TRACE_CAPABILITIES: SimulationCapabilities = {
   callTrace: true,
@@ -74,22 +83,31 @@ function normalizeCallFrame(
   parentReverted = false,
 ): CallFrame {
   const isReverted = parentReverted || Boolean(raw.error);
-  if (!isReverted && raw.logs) {
-    for (const log of raw.logs) {
-      logsOut.push({
-        address: log.address,
-        topics: log.topics,
-        data: log.data,
-      });
+  if (!raw.to && !raw.error && raw.type !== "CREATE" && raw.type !== "CREATE2")
+    throw new SimulationError("invalid-response", "Missing trace recipient");
+  const logs = isReverted ? [] : (raw.logs ?? []);
+  const children = raw.calls ?? [];
+  // Geth position is the number of completed subcalls at the time of LOG.
+  const positioned = logs.every((log) => log.position !== undefined);
+  let cursor = 0;
+  const childCalls: CallFrame[] = [];
+  for (let i = 0; i <= children.length; i++) {
+    while (cursor < logs.length) {
+      const log = logs[cursor];
+      if (!log || (positioned && log.position !== i)) break;
+      logsOut.push({ address: log.address, topics: log.topics, data: log.data });
+      cursor++;
     }
+    const child = children[i];
+    if (child) childCalls.push(normalizeCallFrame(child, logsOut, isReverted));
   }
-
-  const childCalls = raw.calls?.map((child) => normalizeCallFrame(child, logsOut, isReverted));
+  if (cursor !== logs.length)
+    throw new SimulationError("invalid-response", "Invalid trace log positions");
   const value = parseHexBigInt(raw.value);
 
   return {
-    type: raw.type ?? "CALL",
-    from: (raw.from ?? "0x0000000000000000000000000000000000000000") as Address,
+    type: raw.type,
+    from: raw.from,
     ...(raw.to ? { to: raw.to } : {}),
     ...(value !== undefined ? { value } : {}),
     ...(raw.input ? { input: raw.input } : {}),
@@ -97,25 +115,6 @@ function normalizeCallFrame(
     ...(raw.error ? { error: raw.error } : {}),
     ...(childCalls && childCalls.length > 0 ? { calls: childCalls } : {}),
   };
-}
-
-function isValidPrestateDiff(raw: unknown): raw is RawPrestateDiff {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return false;
-  }
-  const rec = raw as Record<string, unknown>;
-  const hasPre = "pre" in rec && rec.pre !== undefined;
-  const hasPost = "post" in rec && rec.post !== undefined;
-  if (!hasPre && !hasPost) {
-    return false;
-  }
-  if (hasPre && (typeof rec.pre !== "object" || rec.pre === null || Array.isArray(rec.pre))) {
-    return false;
-  }
-  if (hasPost && (typeof rec.post !== "object" || rec.post === null || Array.isArray(rec.post))) {
-    return false;
-  }
-  return true;
 }
 
 function indexAccountsByLowercase(
@@ -190,96 +189,56 @@ export function createDebugTraceSimulator(
 
   return {
     name: backendName,
-    async simulate(tx: TxInput): Promise<SimulationResult> {
+    async simulate(tx: TxInput, signal?: AbortSignal): Promise<SimulationResult> {
+      let method = "eth_chainId";
       try {
-        const callObj = buildRpcCallObject(tx);
-
-        // Pin both debug_traceCall invocations to the same block to avoid state skew
-        let blockTag: Hex | "latest" = "latest";
-        let blockNumber: bigint | undefined;
-        try {
-          const latestBlockHex = (await client.request({
-            method: "eth_blockNumber",
-          })) as unknown;
-          if (typeof latestBlockHex === "string" && /^0x[0-9a-fA-F]+$/.test(latestBlockHex)) {
-            blockTag = latestBlockHex as Hex;
-            blockNumber = BigInt(latestBlockHex);
-          }
-        } catch {
-          // Fall back to "latest" if eth_blockNumber is not stubbed on a custom transport;
-          // genuine RPC failures will surface on debug_traceCall below.
-        }
-
-        const [callTraceRaw, prestateRaw] = await Promise.all([
-          client.request({
-            method: "debug_traceCall" as never,
-            params: [
-              callObj,
-              blockTag,
-              { tracer: "callTracer", tracerConfig: { withLog: true } },
-            ] as never,
-          }) as Promise<RawCallTrace | undefined>,
-          client.request({
-            method: "debug_traceCall" as never,
-            params: [
-              callObj,
-              blockTag,
-              { tracer: "prestateTracer", tracerConfig: { diffMode: true } },
-            ] as never,
-          }) as Promise<unknown>,
+        const { call, chainId } = await prepareCall(client, tx, signal);
+        method = "eth_blockNumber";
+        const block = hexQuantity.parse(
+          await client.request({ method: "eth_blockNumber" }, { signal }),
+        );
+        method = "debug_traceCall";
+        const trace = (tracer: string, tracerConfig: Record<string, boolean>) =>
+          client.request(
+            {
+              method: "debug_traceCall" as never,
+              params: [call, block, { tracer, tracerConfig }] as never,
+            },
+            { signal },
+          );
+        const [callRaw, prestateRaw] = await Promise.all([
+          trace("callTracer", { withLog: true }),
+          trace("prestateTracer", { diffMode: true }),
         ]);
-
-        if (!callTraceRaw) {
-          return {
-            ok: false,
-            backend: backendName,
-            capabilities: DEBUG_TRACE_CAPABILITIES,
-            error: "debug_traceCall returned an empty call trace",
-            logs: [],
-            stateDiffs: [],
-          };
-        }
-
-        if (!isValidPrestateDiff(prestateRaw)) {
-          return {
-            ok: false,
-            backend: backendName,
-            capabilities: DEBUG_TRACE_CAPABILITIES,
-            error:
-              "debug_traceCall prestateTracer (diffMode) returned an invalid or non-diff response",
-            logs: [],
-            stateDiffs: [],
-          };
-        }
-
+        method = "prestateTracer";
+        const stateDiffs = normalizePrestateDiff(diffSchema.parse(prestateRaw));
+        method = "callTracer";
+        const raw = traceSchema.parse(callRaw);
+        if (
+          (tx.to ? raw.type !== "CALL" : raw.type !== "CREATE") ||
+          (raw.input !== undefined &&
+            raw.input.toLowerCase() !== (tx.data ?? "0x").toLowerCase()) ||
+          raw.from.toLowerCase() !== tx.from.toLowerCase() ||
+          (tx.to && raw.to?.toLowerCase() !== tx.to.toLowerCase()) ||
+          BigInt(raw.value ?? 0) !== (tx.value ?? 0n)
+        )
+          throw new SimulationError("invalid-response", "Trace does not match transaction");
         const logs: SimulatedLog[] = [];
-        const callTrace = normalizeCallFrame(callTraceRaw, logs);
-        const stateDiffs = normalizePrestateDiff(prestateRaw);
-        const gasUsed = parseHexBigInt(callTraceRaw.gasUsed);
-        const revertReason = callTraceRaw.error
-          ? (callTraceRaw.revertReason ?? callTraceRaw.error)
-          : undefined;
-
+        const callTrace = normalizeCallFrame(raw, logs);
         return {
           ok: true,
           backend: backendName,
+          chainId,
+          blockNumber: BigInt(block),
           capabilities: DEBUG_TRACE_CAPABILITIES,
-          ...(blockNumber !== undefined ? { blockNumber } : {}),
-          ...(gasUsed !== undefined ? { gasUsed } : {}),
-          ...(revertReason !== undefined ? { revertReason } : {}),
+          gasUsed: parseHexBigInt(raw.gasUsed),
+          revertReason: raw.error ? (raw.revertReason ?? raw.error) : undefined,
           logs,
           callTrace,
           stateDiffs,
         };
       } catch (err) {
-        return {
-          ok: false,
-          backend: backendName,
-          capabilities: DEBUG_TRACE_CAPABILITIES,
-          error: formatErrorMessage(err),
-          logs: [],
-          stateDiffs: [],
-        };
+        return rpcFailure(err, backendName, method, signal);
       }
     },
   };

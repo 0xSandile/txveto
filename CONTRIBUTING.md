@@ -1,33 +1,31 @@
 # Contributing to txveto
 
-Thanks for helping make EVM transactions safer for developers, multisigs, and AI agents!
+## Development setup
 
-## Development Setup
+Use Node 24.11+ or Node 22.18+ for development. The distributed CLI supports Node 22.12+. Corepack selects the pnpm version pinned in package.json.
 
 ```bash
 corepack enable
-pnpm install
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run lint
+pnpm run build
+pnpm run test
 ```
 
-## Common Commands
+Build before running Vitest so the distribution and CLI checks use fresh bundles. Use `pnpm run test:watch` during development and `pnpm run format` to apply Biome fixes.
 
-```bash
-pnpm run typecheck   # TypeScript strict typecheck
-pnpm run lint        # Biome lint & format check
-pnpm run format      # Auto-format with Biome
-pnpm run build       # Bundle ESM library, .d.ts, and CLI with tsup
-pnpm run test        # Run Vitest unit & integration tests (includes dist/ checks after build)
-```
+## Integration checks
 
-## Good First Contributions
+Run these from the repository root after building.
 
-- Additional protocol-specific policy presets (e.g., DeFi routers, DAO governance)
-- Additional event/slot decoders (e.g., WETH9, Safe modules, EIP-7201 namespaces)
-- Framework adapters (e.g., MCP server wrapper, GitHub Action)
-- Regression test fixtures for real-world exploit/mistake patterns
+- `pnpm run test:anvil` needs Anvil on PATH. CI uses Foundry 1.7.1. The test creates a disposable chain bound to loopback and forks that local chain. It checks fee context, native transfers, reverts, event logs, proxy storage changes and the HTTP proxy. It needs no funded wallet or external chain.
+- `pnpm run test:package` needs Bash, npm and registry access. It installs a local tarball into temporary projects at the minimum and development viem versions. It loads all public entry points, runs the installed demo, and signs and decodes four transaction types offline using temporary test accounts.
 
-## Pull Request Checklist
+## Reviewing changes
 
-1. Keep changes minimal, strictly typed, and covered by Vitest tests.
-2. Never introduce fail-open defaults or silently ignore unknown policy keys.
-3. Run `pnpm run typecheck && pnpm run lint && pnpm run build && pnpm run test` before opening a PR.
+For each new rule, define activation and evidence requirements in `src/policy/coverage.ts`. Exercise passing, warning, blocking and incomplete outcomes as applicable. Keep integer precision throughout. Include a regression fixture for each behavioral fix and use local Anvil for changes that affect RPC semantics.
+
+Keep provider URLs, signed payloads and signing material out of logs and issues. Follow [SECURITY.md](SECURITY.md) for private reports. Update the README, examples and changelog when changing public behavior.
+
+Before tagging, verify both integration checks, confirm package and tag versions agree, and review the packed file list. Publishing a GitHub release runs the npm publish workflow. A tag push alone does not publish the package.

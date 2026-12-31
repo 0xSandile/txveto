@@ -87,6 +87,10 @@ async function startMockCheckRpc(mode: "allow" | "warn" | "block") {
         res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result }));
       };
 
+      if (body.method === "eth_chainId") {
+        send("0x1");
+        return;
+      }
       if (body.method === "eth_blockNumber") {
         send("0x10");
         return;
@@ -164,6 +168,10 @@ async function startMockCheckRpc(mode: "allow" | "warn" | "block") {
 describe("formatter & serialization", () => {
   it("serializes BigInt values safely and formats reports", () => {
     const report: VetoReport = {
+      schemaVersion: 2,
+      policyName: "test",
+      coverage: "complete",
+      checks: [],
       decision: "ALLOW",
       tx: {
         from: ALICE,
@@ -399,3 +407,47 @@ describe.runIf(existsSync(DIST_DIR) || Boolean(process.env.CI))(
     });
   },
 );
+
+it("reports missing fee evidence in JSON, then checks an explicit fee bound", async () => {
+  const rpc = await startMockCheckRpc("allow");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "txveto-fees-"));
+  try {
+    const file = path.join(dir, "fee.yaml");
+    await writeFile(file, 'rules:\n  maxGasFeeEth: "0.02"\n');
+    const args = [
+      "check",
+      "--rpc",
+      rpc.url,
+      "--from",
+      ALICE,
+      "--to",
+      BOB,
+      "--policy",
+      file,
+      "--json",
+      "--chain-id",
+      "1",
+    ];
+    const missing = await runCliInProcess(args);
+    expect(missing.exitCode).toBe(2);
+    expect(JSON.parse(missing.stdout)).toMatchObject({ coverage: "partial", decision: "BLOCK" });
+    const bounded = await runCliInProcess([
+      ...args,
+      "--gas",
+      "21000",
+      "--max-fee-per-gas",
+      "10",
+      "--max-priority-fee-per-gas",
+      "1",
+    ]);
+    expect(bounded.exitCode).toBe(0);
+    expect(JSON.parse(bounded.stdout)).toMatchObject({
+      schemaVersion: 2,
+      coverage: "complete",
+      maxExecutionFeeWei: "210000",
+    });
+  } finally {
+    await rpc.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

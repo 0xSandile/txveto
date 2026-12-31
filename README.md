@@ -2,7 +2,9 @@
 
 Local EVM transaction simulation and declarative policy firewall for **AI agents**, **Safe multisigs**, and **CI deployment checks**.
 
-Simulate any transaction before signing or broadcasting, extract exact asset/approval (ERC-20, ERC-721, ERC-1155, Permit2), storage (EIP-1967), call-trace (`DELEGATECALL`/`CALLCODE`/`SELFDESTRUCT`), and EIP-7702 delegation effects, and enforce a strict fail-closed YAML policy — with zero API keys.
+Evaluate a prepared EVM transaction against a YAML policy. txveto uses token events, call traces, EIP-1967 storage changes and EIP-7702 authorizations to explain a verdict. The offline demo needs no credentials. Live checks require a trusted JSON-RPC endpoint.
+
+**Read the coverage field alongside the decision.** An ALLOW describes the checks that passed on one simulation snapshot. Event-derived amounts depend on what contracts emit, and state can change before inclusion.
 
 ## Quickstart (zero RPC required)
 
@@ -18,7 +20,7 @@ npx txveto demo
 pnpm add txveto viem
 ```
 
-Requires Node.js `>=22.12.0` and `viem` `>=2.23.0 <3.0.0` (peer dependency).
+Requires Node.js `>=22.12.0` and `viem` `>=2.24.0 <3.0.0` (peer dependency).
 
 ## Usage
 
@@ -31,7 +33,7 @@ txveto init --preset strict-agent --out txveto.policy.yaml
 # Check a transaction
 # Exit codes: 0 = ALLOW (or WARN without --strict), 2 = BLOCK, 3 = WARN with --strict, 1 = error
 txveto check \
-  --rpc https://eth.llamarpc.com \
+  --rpc "$RPC_URL" \
   --policy txveto.policy.yaml \
   --from 0xYourAddress \
   --to 0xContractAddress \
@@ -42,12 +44,25 @@ txveto check \
 
 # Or load transaction fields (including EIP-7702 authorizationList) from a JSON file
 txveto check \
-  --rpc https://eth.llamarpc.com \
+  --rpc "$RPC_URL" \
   --preset strict-agent \
-  --tx-file ./tx.json
+  --tx-file ./examples/transfer.json
 ```
 
-Supported simulation backends (`--backend`):
+Use a node for the intended chain and replace example addresses with your own. The [transaction file](examples/transfer.json) demonstrates a 0.01 ETH transfer on chain 1. File quantities accept decimal strings, hex quantities and safe unsigned JSON integers. Use strings for large values. The flag equivalents include `--chain-id`, `--nonce`, `--gas`, `--gas-price`, `--max-fee-per-gas` and `--max-priority-fee-per-gas`. Use `--full-addresses` for manual review.
+
+Legacy, EIP-2930, EIP-1559 and EIP-7702 transaction contexts are supported. Use a file for access lists or authorization tuples. Blob transactions are rejected. Never combine legacy gas price with dynamic fee fields. A supplied chain ID must match the simulation chain.
+
+### Backend compatibility
+
+| Backend           | Trace  | State diff | Built-in presets                                   |
+| ----------------- | ------ | ---------- | -------------------------------------------------- |
+| `debug_traceCall` | Yes    | Yes        | All three when both tracers return valid evidence  |
+| `anvil`           | Yes    | Yes        | All three on a compatible local fork               |
+| `eth_simulateV1`  | No     | No         | All three block for incomplete coverage by default |
+| `auto`            | Varies | Varies     | Uses the selected backend's coverage               |
+
+Backend details for `--backend`
 
 - `auto` _(default)_ — tries `debug_traceCall` first for full call-trace and state-diff coverage, falling back to `eth_simulateV1` if unsupported
 - `debug_traceCall` — `callTracer` + `prestateTracer` diff mode (full trace + storage/code diff coverage)
@@ -55,6 +70,8 @@ Supported simulation backends (`--backend`):
 - `anvil` — spawns an ephemeral local Foundry fork
 
 > **Fail-closed capability enforcement:** By default (`allowPartialSimulation: false`), if active policy rules require `callTrace` or `stateDiffs` (such as `denyProxyUpgrade`, `denyDelegateCall`, `warnOnDelegateCall`, `denySelfDestruct`, or `deniedTargets`) and the backend does not provide them (e.g., `eth_simulateV1`), `txveto` emits an `insufficient-simulation-coverage` `BLOCK` finding. Set `allowPartialSimulation: true` only when you intentionally accept partial coverage.
+
+If the provider rejects debug tracing, use a trusted provider supporting both tracers or install Foundry and use `--backend anvil`. Trace pairs require a successful block lookup. A report with `fallbackReason` explains a switch to partial evidence. Logs follow tracer positions where available. Providers omitting positions cannot guarantee nested event order.
 
 ### 2. `viem` middleware (for AI agents & scripts)
 
@@ -100,22 +117,46 @@ try {
 }
 ```
 
+A local account signs before the transport receives the raw transaction. For a pre-signing decision, call `vetoTransaction({tx, simulator, policy})` on the prepared input and enforce the returned decision before signing. Set `blockOnWarn: true` in the transport to refuse warnings. A policy path is resolved for each inspected request.
+
 ### 3. Local JSON-RPC firewall proxy
 
 ```bash
 txveto proxy \
-  --rpc https://eth.llamarpc.com \
+  --rpc "$RPC_URL" \
   --port 8546 \
   --preset strict-agent
 ```
 
 Point any wallet, script, or agent framework at `http://127.0.0.1:8546` using `Content-Type: application/json`. Read calls pass through untouched; write methods (`eth_sendTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync`, `wallet_sendTransaction`, `wallet_sendCalls`) are simulated and vetoed with JSON-RPC error `-32003` if they violate policy. Private/bundle submission methods are denied by default, and JSON-RPC batches containing more than one write transaction are rejected fail-closed so earlier writes cannot mutate state for later ones.
 
+The proxy loads its policy once at startup. Restart it after changing a file. Use `--block-on-warn` for strict enforcement. The programmatic `upstreamTimeoutMs` defaults to 30 seconds across body reading, inspection, callbacks and forwarding. Each Anvil simulator allows two concurrent forks by default. Configure `anvilOptions.maxConcurrentForks` to change the limit.
+
+### Wallet groups and custom simulators
+
+A single `wallet_sendCalls` item follows normal inspection. Multiple calls require an adapter implementing `simulateCalls(calls, signal)` that models the wallet’s actual ordered execution with shared state. Built-in adapters reject multi-call groups. A custom adapter must return one result per call in order, using the same observed chain and block throughout. Independent simulations cannot establish this guarantee. The group report includes `calls` and `children` in input order and evaluates ETH, ERC-20 and execution-fee limits across the group. The report callback fires once per group.
+
+Custom simulators should honor the optional abort signal, return normalized logs and state diffs, and declare `capabilities: { callTrace, stateDiffs }`. Supply the root frame when claiming trace coverage and the observed chain ID when the input requests a chain. An empty diff array with explicit coverage represents a checked, unchanged state. Missing capability declarations leave dependent checks incomplete.
+
+## Reading reports and upgrading from 0.1
+
+- Policy files remain at `version: 1`. JSON reports use `schemaVersion: 2`. Bigints serialize as decimal strings.
+- Inspect `policyName`, `simulation.chainId`, `simulation.blockNumber`, `coverage` and `checks`. Coverage is `complete`, `partial` or `failed`. Each active check reports `passed`, `incomplete`, `WARN` or `BLOCK`. A check can have a finding and still list missing evidence. Explicit partial coverage or a severity override can permit a partial report.
+- `maxGasFeeEth` uses gas limit times maximum fee per gas or legacy gas price. Missing operands produce a finding that blocks by default. Simulated usage cannot establish the maximum. The limit covers execution gas only. It excludes additional rollup data charges.
+- EIP-7702 effects have nullable `account` and an attribution of `observed`, `recovered`, `supplied` or `unknown`. Requested authorizations may be present even when execution reverts. Call effects retain the original delegate opcode.
+- Proxy veto errors include a summary. Use a trusted `onReport` callback for full reports. Treat transaction data and traces as sensitive. See [security and trust boundaries](SECURITY.md).
+
 ## Built-in Presets
 
 - `strict-agent` — fail-closed, `0.1 ETH` cap, denies reverts, unlimited ERC-20 & Permit2 approvals, `ApprovalForAll`, proxy upgrades, EIP-7702 delegations, `SELFDESTRUCT`; warns on `DELEGATECALL`/`CALLCODE`.
 - `multisig` — fail-closed, denies reverts, unlimited ERC-20 & Permit2 approvals, `ApprovalForAll`, EIP-7702 delegations, `SELFDESTRUCT`; warns on proxy upgrades and `DELEGATECALL`/`CALLCODE`.
 - `ci-deploy` — fail-closed, denies reverts, EIP-7702 delegations, and `SELFDESTRUCT`; warns on proxy upgrades.
+
+## Writing a policy
+
+Start with `txveto init --preset strict-agent`. Set caps in ETH or raw token units, quote addresses and amounts, then test the policy with `check --strict --json`. `allowedTargets` checks the top-level target. `deniedTargets` also checks observed interactions, recipients, active approvals and delegates. Empty allowlists deny all applicable entries.
+
+For a Safe, simulate the fully encoded outer call to the Safe with the real executor as `from`. Use [the treasury example](examples/safe.policy.yaml), replacing the watched address with your Safe. It caps the Safe's aggregate outgoing ETH and mainnet USDC while checking the outer execution fee. A successful outer call alone cannot establish that a Safe inner operation succeeded. Review Safe events and traces.
 
 ## Policy YAML Reference
 

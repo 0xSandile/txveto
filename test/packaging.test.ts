@@ -32,6 +32,13 @@ describe("examples & preset YAML validation", () => {
     expect(multisig.rules.severityOverrides?.["proxy-upgrade"]).toBe("WARN");
   });
 
+  it("validates the treasury example and its exact limits", async () => {
+    const policy = await loadPolicyFromFile(path.join(ROOT_DIR, "examples/safe.policy.yaml"));
+    expect(policy.rules.watchedAccounts).toEqual(["0x3333333333333333333333333333333333333333"]);
+    expect(policy.rules.maxGasFeeEth).toBe("0.02");
+    expect(policy.rules.maxEthOut).toBe("0.5");
+  });
+
   it("round-trips renderPresetYaml for all built-in presets through strict schema", () => {
     for (const presetName of PRESET_NAMES) {
       const yaml = renderPresetYaml(presetName);
@@ -71,6 +78,10 @@ describe.runIf(existsSync(DIST_DIR) || Boolean(process.env.CI))(
       expect(rootMod.TxVetoBlockedError).toBe(ViemBlockedError);
 
       const dummyReport: VetoReport = {
+        schemaVersion: 2,
+        policyName: "test",
+        coverage: "complete",
+        checks: [],
         decision: "BLOCK",
         tx: { from: "0x1111111111111111111111111111111111111111" },
         simulation: { ok: false, backend: "custom", error: "blocked", logs: [], stateDiffs: [] },

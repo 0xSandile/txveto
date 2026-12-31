@@ -1,0 +1,13 @@
+# Replace the placeholder with the Safe that owns the funds on your chain.
+version: 1
+name: safe-treasury
+failOpen: false
+rules:
+  watchedAccounts:
+    - "0x3333333333333333333333333333333333333333"
+  maxEthOut: "0.5"
+  maxTokenOut:
+    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": "100000000"
+  maxGasFeeEth: "0.02"
+  denyProxyUpgrade: true
+  warnOnDelegateCall: true

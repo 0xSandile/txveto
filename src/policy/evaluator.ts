@@ -1,7 +1,5 @@
 import { formatEther, parseEther } from "viem";
-import { ZERO_ADDRESS } from "../constants.js";
 import type {
-  ApprovalEffect,
   PolicyAction,
   PolicyFinding,
   RuleSeverity,
@@ -10,7 +8,9 @@ import type {
   TxInput,
   VetoReport,
 } from "../types.js";
+import { planChecks } from "./coverage.js";
 import type { PolicyConfig, PolicyRuleId } from "./schema.js";
+import { checkTargets, isApprovalRevocation } from "./targets.js";
 
 function lc(addr: string): string {
   return addr.toLowerCase();
@@ -27,270 +27,40 @@ function getSeverity(
   return policy.rules.severityOverrides?.[rule] ?? defaultSeverity;
 }
 
-function isApprovalRevocation(approval: ApprovalEffect): boolean {
-  return (
-    ((approval.standard === "ERC20" || approval.standard === "PERMIT2") &&
-      approval.amount === 0n) ||
-    (approval.standard === "ERC721" && lc(approval.spender) === ZERO_ADDRESS) ||
-    (approval.standard === "ERC721/1155" && approval.approved === false)
-  );
-}
-
-function computeDecision(findings: readonly PolicyFinding[]): PolicyAction {
+export function computeDecision(findings: readonly PolicyFinding[]): PolicyAction {
   if (findings.some((f) => f.severity === "BLOCK")) return "BLOCK";
   if (findings.some((f) => f.severity === "WARN")) return "WARN";
   return "ALLOW";
 }
 
-export function evaluatePolicy(
+function executionFee(tx: TxInput) {
+  const price = tx.maxFeePerGas ?? tx.gasPrice;
+  return tx.gas !== undefined && price !== undefined ? tx.gas * price : undefined;
+}
+
+export function checkLimits(
   tx: TxInput,
-  simulation: SimulationResult,
   effects: TransactionEffects,
   policy: PolicyConfig,
-): VetoReport {
-  const findings: PolicyFinding[] = [];
-  const rules = policy.rules;
+  maxGasFeeWei: bigint | undefined,
+  missingFees: string[],
+  findings: PolicyFinding[],
+) {
+  const { rules } = policy;
+  function push(
+    rule: PolicyRuleId,
+    severity: RuleSeverity,
+    message: string,
+    details: Record<string, unknown>,
+  ) {
+    findings.push({ rule, severity: getSeverity(policy, rule, severity), message, details });
+  }
   const watchedAccounts = new Set(
     (rules.watchedAccounts && rules.watchedAccounts.length > 0
       ? rules.watchedAccounts
       : [tx.from]
     ).map(lc),
   );
-
-  const push = (
-    rule: PolicyRuleId,
-    defaultSeverity: RuleSeverity,
-    message: string,
-    details?: Record<string, unknown>,
-  ) => {
-    findings.push({
-      rule,
-      severity: getSeverity(policy, rule, defaultSeverity),
-      message,
-      ...(details ? { details } : {}),
-    });
-  };
-
-  const proxySeverity: RuleSeverity | undefined = rules.denyProxyUpgrade
-    ? "BLOCK"
-    : rules.severityOverrides?.["proxy-upgrade"];
-  const delegateCallSeverity: RuleSeverity | undefined = rules.denyDelegateCall
-    ? "BLOCK"
-    : rules.warnOnDelegateCall
-      ? "WARN"
-      : rules.severityOverrides?.["delegate-call"];
-  const eip7702RuleActive = rules.denyEip7702Delegation || rules.allowedDelegates !== undefined;
-
-  // Fail-closed simulation check
-  if (!simulation.ok) {
-    const defaultSev: RuleSeverity = policy.failOpen ? "WARN" : "BLOCK";
-    push(
-      "simulation-failed",
-      defaultSev,
-      `Simulation failed (${simulation.backend}): ${simulation.error ?? "unknown error"}`,
-      { backend: simulation.backend, failOpen: policy.failOpen },
-    );
-  } else if (!rules.allowPartialSimulation) {
-    // Fail-closed capability coverage check when backend lacks callTrace or stateDiffs
-    const capabilities = simulation.capabilities ?? { callTrace: true, stateDiffs: true };
-    const missingCapabilities: string[] = [];
-    const affectedRules: string[] = [];
-
-    const callTraceRules: PolicyRuleId[] = [];
-    if (delegateCallSeverity) callTraceRules.push("delegate-call");
-    if (rules.denySelfDestruct) callTraceRules.push("deny-self-destruct");
-    if (rules.deniedTargets && rules.deniedTargets.length > 0) {
-      callTraceRules.push("denied-target");
-    }
-
-    const stateDiffRules: PolicyRuleId[] = [];
-    if (proxySeverity) stateDiffRules.push("proxy-upgrade");
-    if (eip7702RuleActive) stateDiffRules.push("deny-eip7702-delegation");
-
-    if (!capabilities.callTrace && callTraceRules.length > 0) {
-      missingCapabilities.push("callTrace");
-      affectedRules.push(...callTraceRules);
-    }
-    if (!capabilities.stateDiffs && stateDiffRules.length > 0) {
-      missingCapabilities.push("stateDiffs");
-      affectedRules.push(...stateDiffRules);
-    }
-
-    if (missingCapabilities.length > 0) {
-      const uniqueRules = Array.from(new Set(affectedRules));
-      push(
-        "insufficient-simulation-coverage",
-        "BLOCK",
-        `Simulation backend "${simulation.backend}" lacks ${missingCapabilities.join(" and ")} required by active policy rules (${uniqueRules.join(", ")})`,
-        {
-          backend: simulation.backend,
-          missingCapabilities,
-          affectedRules: uniqueRules,
-        },
-      );
-    }
-  }
-
-  // Revert check
-  if (effects.reverted && !rules.allowRevert) {
-    push(
-      "tx-reverted",
-      "BLOCK",
-      `Transaction reverted in simulation: ${effects.revertReason ?? "execution reverted"}`,
-      { revertReason: effects.revertReason },
-    );
-  }
-
-  // Target allowlist (enforced whenever defined; empty array denies all; null/contract-creation blocked)
-  if (rules.allowedTargets !== undefined) {
-    const allowedTargets = rules.allowedTargets.map(lc);
-    if (!tx.to) {
-      push(
-        "allowed-targets",
-        "BLOCK",
-        "Contract creation transaction (null target) is not permitted when allowedTargets is configured",
-        { target: null },
-      );
-    } else {
-      const target = lc(tx.to);
-      if (!allowedTargets.includes(target)) {
-        push("allowed-targets", "BLOCK", `Target contract ${tx.to} is not in allowedTargets`, {
-          target,
-        });
-      }
-    }
-  }
-
-  // Target denylist across top-level target, approvals, transfers, delegations, selfdestructs, and touched contracts
-  const deniedTargets = rules.deniedTargets?.map(lc);
-  if (deniedTargets && deniedTargets.length > 0) {
-    const deniedSet = new Set(deniedTargets);
-    const txToLower = tx.to ? lc(tx.to) : "";
-    const reportedTouched = new Set<string>();
-
-    if (txToLower && deniedSet.has(txToLower)) {
-      reportedTouched.add(txToLower);
-      push("denied-target", "BLOCK", `Target contract ${tx.to} is in deniedTargets`, {
-        target: txToLower,
-      });
-    }
-    for (const approval of effects.approvals) {
-      if (!isApprovalRevocation(approval) && deniedSet.has(lc(approval.spender))) {
-        push("denied-target", "BLOCK", `Approval spender ${approval.spender} is in deniedTargets`, {
-          spender: lc(approval.spender),
-          token: approval.token,
-        });
-      }
-    }
-    for (const transfer of effects.nativeTransfers) {
-      if (transfer.to && deniedSet.has(lc(transfer.to))) {
-        const recipient = lc(transfer.to);
-        reportedTouched.add(recipient);
-        push(
-          "denied-target",
-          "BLOCK",
-          `Native ETH transfer recipient ${transfer.to} is in deniedTargets`,
-          {
-            recipient,
-            valueWei: transfer.value.toString(),
-          },
-        );
-      }
-    }
-    for (const transfer of effects.erc20Transfers) {
-      if (deniedSet.has(lc(transfer.to))) {
-        const recipient = lc(transfer.to);
-        reportedTouched.add(recipient);
-        push(
-          "denied-target",
-          "BLOCK",
-          `ERC-20 transfer recipient ${transfer.to} is in deniedTargets`,
-          {
-            recipient,
-            token: transfer.token,
-            amount: transfer.amount.toString(),
-          },
-        );
-      }
-    }
-    for (const transfer of effects.erc721Transfers) {
-      if (deniedSet.has(lc(transfer.to))) {
-        const recipient = lc(transfer.to);
-        reportedTouched.add(recipient);
-        push(
-          "denied-target",
-          "BLOCK",
-          `ERC-721 transfer recipient ${transfer.to} is in deniedTargets`,
-          {
-            recipient,
-            token: transfer.token,
-            tokenId: transfer.tokenId.toString(),
-          },
-        );
-      }
-    }
-    for (const transfer of effects.erc1155Transfers) {
-      if (deniedSet.has(lc(transfer.to))) {
-        const recipient = lc(transfer.to);
-        reportedTouched.add(recipient);
-        push(
-          "denied-target",
-          "BLOCK",
-          `ERC-1155 transfer recipient ${transfer.to} is in deniedTargets`,
-          {
-            recipient,
-            token: transfer.token,
-            id: transfer.id.toString(),
-            amount: transfer.amount.toString(),
-          },
-        );
-      }
-    }
-    for (const delegation of effects.eip7702Delegations) {
-      if (deniedSet.has(lc(delegation.delegate))) {
-        const delegate = lc(delegation.delegate);
-        reportedTouched.add(delegate);
-        push(
-          "denied-target",
-          "BLOCK",
-          `EIP-7702 delegate ${delegation.delegate} is in deniedTargets`,
-          {
-            account: delegation.account,
-            delegate,
-            source: delegation.source,
-          },
-        );
-      }
-    }
-    for (const sd of effects.selfDestructs) {
-      if (sd.beneficiary && deniedSet.has(lc(sd.beneficiary))) {
-        const beneficiary = lc(sd.beneficiary);
-        reportedTouched.add(beneficiary);
-        push(
-          "denied-target",
-          "BLOCK",
-          `SELFDESTRUCT beneficiary ${sd.beneficiary} is in deniedTargets`,
-          {
-            contract: sd.contract,
-            beneficiary,
-          },
-        );
-      }
-    }
-    for (const contract of effects.touchedContracts) {
-      const contractLower = lc(contract);
-      if (
-        contractLower !== txToLower &&
-        !reportedTouched.has(contractLower) &&
-        deniedSet.has(contractLower)
-      ) {
-        reportedTouched.add(contractLower);
-        push("denied-target", "BLOCK", `Transaction interacts with denied contract ${contract}`, {
-          contract: contractLower,
-        });
-      }
-    }
-  }
 
   // Max ETH outflow from watched accounts (defaults to [tx.from])
   if (rules.maxEthOut !== undefined) {
@@ -314,10 +84,14 @@ export function evaluatePolicy(
 
   // Max gas fee cap (gas * (maxFeePerGas ?? gasPrice))
   if (rules.maxGasFeeEth !== undefined) {
-    const gasLimit = tx.gas ?? simulation.gasUsed;
-    const feePerGas = tx.maxFeePerGas ?? tx.gasPrice;
-    if (gasLimit !== undefined && feePerGas !== undefined) {
-      const maxGasFeeWei = gasLimit * feePerGas;
+    if (maxGasFeeWei === undefined) {
+      push(
+        "max-gas-fee-eth",
+        "BLOCK",
+        `Cannot establish maximum execution fee. Supply ${missingFees.join(" and ")}.`,
+        { missing: missingFees },
+      );
+    } else {
       const limitWei = parseEther(rules.maxGasFeeEth);
       if (maxGasFeeWei > limitWei) {
         push(
@@ -327,8 +101,6 @@ export function evaluatePolicy(
           {
             maxGasFeeWei: maxGasFeeWei.toString(),
             limitWei: limitWei.toString(),
-            gas: gasLimit.toString(),
-            feePerGasWei: feePerGas.toString(),
           },
         );
       }
@@ -357,7 +129,82 @@ export function evaluatePolicy(
       }
     }
   }
+}
 
+export function evaluatePolicy(
+  tx: TxInput,
+  simulation: SimulationResult,
+  effects: TransactionEffects,
+  policy: PolicyConfig,
+): VetoReport {
+  const findings: PolicyFinding[] = [];
+  const rules = policy.rules;
+  const push = (
+    rule: PolicyRuleId,
+    defaultSeverity: RuleSeverity,
+    message: string,
+    details?: Record<string, unknown>,
+  ) => {
+    findings.push({
+      rule,
+      severity: getSeverity(policy, rule, defaultSeverity),
+      message,
+      ...(details ? { details } : {}),
+    });
+  };
+
+  const plan = planChecks(tx, simulation, rules);
+  const {
+    proxySeverity,
+    delegateCallSeverity,
+    eip7702RuleActive,
+    affectedRules,
+    missingCapabilities,
+  } = plan;
+  if (!simulation.ok) {
+    const hardFailure =
+      simulation.failure === "invalid-transaction" ||
+      simulation.failure === "chain-mismatch" ||
+      simulation.failure === "cancelled";
+    if (hardFailure) {
+      findings.push({
+        rule: "simulation-failed",
+        severity: "BLOCK",
+        message: simulation.error ?? "Invalid execution context",
+      });
+    } else {
+      push(
+        "simulation-failed",
+        policy.failOpen ? "WARN" : "BLOCK",
+        `Simulation failed (${simulation.backend}): ${simulation.error ?? "unknown error"}`,
+        { backend: simulation.backend, failOpen: policy.failOpen },
+      );
+    }
+  } else if (
+    !rules.allowPartialSimulation &&
+    affectedRules.some((rule) => rule !== "max-gas-fee-eth")
+  ) {
+    push(
+      "insufficient-simulation-coverage",
+      "BLOCK",
+      `Missing ${missingCapabilities.join(", ")} for ${affectedRules.join(", ")}`,
+      { backend: simulation.backend, missingCapabilities, affectedRules },
+    );
+  }
+
+  // Revert check
+  if (effects.reverted && !rules.allowRevert) {
+    push(
+      "tx-reverted",
+      "BLOCK",
+      `Transaction reverted in simulation: ${effects.revertReason ?? "execution reverted"}`,
+      { revertReason: effects.revertReason },
+    );
+  }
+
+  checkTargets(tx, effects, rules, push);
+  const maxExecutionFeeWei = executionFee(tx);
+  checkLimits(tx, effects, policy, maxExecutionFeeWei, plan.missingFees, findings);
   // Approvals & spenders
   const allowedSpenders = rules.allowedSpenders?.map(lc);
   for (const approval of effects.approvals) {
@@ -445,7 +292,7 @@ export function evaluatePolicy(
       push(
         "deny-eip7702-delegation",
         "BLOCK",
-        `EIP-7702 delegation from ${delegation.account} to ${delegation.delegate} (${delegation.source})`,
+        `EIP-7702 delegation from ${delegation.account ?? "unknown authority"} to ${delegation.delegate} (${delegation.source})`,
         {
           account: delegation.account,
           delegate: delegation.delegate,
@@ -458,16 +305,25 @@ export function evaluatePolicy(
   // DELEGATECALL / CALLCODE (override activation and deduplication consistent with proxy-upgrade)
   if (delegateCallSeverity && effects.delegateCalls.length > 0) {
     const effectiveSeverity = getSeverity(policy, "delegate-call", delegateCallSeverity);
-    const seen = new Set<string>();
+    const pairs = new Map<string, { caller: string; target: string; opcodes: Set<string> }>();
     for (const dc of effects.delegateCalls) {
       const key = `${lc(dc.caller)}:${lc(dc.target)}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const pair = pairs.get(key) ?? {
+        caller: dc.caller,
+        target: dc.target,
+        opcodes: new Set<string>(),
+      };
+      pair.opcodes.add(dc.opcode);
+      pairs.set(key, pair);
+    }
+    for (const dc of pairs.values()) {
+      const opcode = [...dc.opcodes].join("/");
       const message =
         effectiveSeverity === "BLOCK"
-          ? `DELEGATECALL from ${dc.caller} to ${dc.target} is denied by policy`
-          : `Transaction performs DELEGATECALL from ${dc.caller} to ${dc.target}`;
+          ? `${opcode} from ${dc.caller} to ${dc.target} is denied by policy`
+          : `Transaction performs ${opcode} from ${dc.caller} to ${dc.target}`;
       push("delegate-call", delegateCallSeverity, message, {
+        opcode,
         caller: dc.caller,
         target: dc.target,
       });
@@ -490,6 +346,11 @@ export function evaluatePolicy(
   }
 
   return {
+    schemaVersion: 2,
+    policyName: policy.name ?? "custom",
+    checks: plan.summarize(findings),
+    coverage: !simulation.ok ? "failed" : affectedRules.length ? "partial" : "complete",
+    maxExecutionFeeWei,
     decision: computeDecision(findings),
     tx,
     simulation,
