@@ -204,7 +204,7 @@ rules:
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md).
+Use a topic branch and a pull request for each change. See the [development and release workflow](./CONTRIBUTING.md) for local checks, CI and manual npm publication. Report sensitive issues privately as described in [SECURITY.md](./SECURITY.md).
 
 ## License
 
