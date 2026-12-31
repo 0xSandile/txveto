@@ -54,6 +54,9 @@
       "import": "./dist/proxy/index.js"
     }
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsup",
     "typecheck": "tsc --noEmit",
@@ -61,7 +64,7 @@
     "format": "biome check --write .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepublishOnly": "pnpm run typecheck && pnpm run lint && pnpm run build && pnpm run test"
+    "prepublishOnly": "npm run typecheck && npm run lint && npm run build && npm run test"
   },
   "peerDependencies": {
     "viem": ">=2.23.0 <3.0.0"
