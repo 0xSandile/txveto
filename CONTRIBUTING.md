@@ -1,5 +1,16 @@
 # Contributing to txveto
 
+## Start a change
+
+Create a short-lived branch from the current main branch. Use a descriptive prefix such as `feature/`, `fix/`, `security/`, `ci/`, `release/` or `hotfix/`.
+
+```bash
+git fetch origin main
+git switch --no-track -c feature/my-change origin/main
+```
+
+In each new clone, run `git config --local core.hooksPath .githooks` to guard against accidental direct pushes to main and updates or deletions of version tags. If your clone already has custom hooks, integrate the pre-push check into those hooks instead. This local check is optional and bypassable. Only active GitHub rules can enforce the policy for everyone.
+
 ## Development setup
 
 Use Node 24.11+ or Node 22.18+ for development. The distributed CLI supports Node 22.12+. Corepack selects the pnpm version pinned in package.json.
@@ -10,7 +21,8 @@ pnpm install --frozen-lockfile
 pnpm run typecheck
 pnpm run lint
 pnpm run build
-pnpm run test
+pnpm run test:coverage
+pnpm audit --audit-level high
 ```
 
 Build before running Vitest so the distribution and CLI checks use fresh bundles. Use `pnpm run test:watch` during development and `pnpm run format` to apply Biome fixes.
@@ -28,4 +40,32 @@ For each new rule, define activation and evidence requirements in `src/policy/co
 
 Keep provider URLs, signed payloads and signing material out of logs and issues. Follow [SECURITY.md](SECURITY.md) for private reports. Update the README, examples and changelog when changing public behavior.
 
-Before tagging, verify both integration checks, confirm package and tag versions agree, and review the packed file list. Publishing a stable GitHub release or manually dispatching the publish workflow at a matching stable tag runs both CI jobs before npm publication. A tag push alone does not publish the package.
+## Pull requests
+
+Push the topic branch with `git push -u origin HEAD` and open a PR against `main`. A draft PR runs the checks while work is in progress. You can also run CI manually against a branch from the Actions page after this workflow lands.
+
+- Node 22 and 24 each run type checking, linting, the build, Vitest coverage, both packed consumers and Anvil integration tests.
+- The project-wide minimums for source files are 82% statements, 77% branches, 82% functions and 84% lines.
+- The dependency audit fails for high or critical findings. CodeQL analyzes JavaScript and TypeScript. Review the results and any alerts before merging. Dependabot opens weekly npm and GitHub Actions update PRs.
+
+Review the final diff, resolve conversations, and update the branch with main before merging. The maintainer decides when to merge. No workflow merges PRs.
+
+## One-time GitHub setup for the owner
+
+Use a trusted checkout containing these files and an authenticated GitHub CLI with repository administration and environment write permissions. Review the script before running it. The first command prints the intended rulesets. The second applies the settings to `0xSandile/txveto`.
+
+```bash
+node integration/configure-github.mjs
+node integration/configure-github.mjs --apply
+```
+
+The script creates two active rulesets with no bypass actors. Main requires a PR with resolved conversations, an up-to-date branch, and the four CI jobs plus the separate CodeQL findings check. Direct pushes, force pushes and deletion are blocked. Version tags matching `v*` may be created but cannot be moved or deleted. The sole maintainer can merge without another approver. Increase the approval count when another reviewer joins.
+
+The script also configures an `npm` environment restricted to main with the owner as required reviewer. The owner may approve their own manual run. Conflicting settings require manual review. Check Settings → Rules → Rulesets and Settings → Environments before relying on enforcement.
+
+## Release procedure
+
+1. Submit the version and changelog update through a PR. After merging, confirm that CI passed on the exact main commit. Review `npm pack --dry-run`.
+2. When a release is requested, create a fresh annotated tag `vX.Y.Z` matching the package version. Push that tag and explicitly publish the GitHub Release using the verified tag. Neither action starts the new npm workflow. Keep the legacy automatic publisher disabled.
+3. Only when npm publication is separately requested, select **Manual npm publication** in Actions, choose **main** and enter the version without the v prefix. Configure npm trusted publishing for `npm.yml` and the `npm` environment, or use an environment-scoped `NPM_TOKEN`.
+4. The workflow requires a published stable GitHub Release, matching package and tag, successful main CI for the tagged commit, and an existing approval policy. It builds from that commit and checks the installed package. Review the version and artifact before approving the environment deployment. The publish job verifies the tag and archive digest again before publishing with provenance to npm’s latest channel.
